@@ -19761,7 +19761,6 @@ struct CoreTables {
 }
 /// The block facts and the tables read from them.
 struct GameplayTables {
-    behaviour_json: serde_json::Value,
     facts: BlockFacts,
     gameplay_projection: Vec<horizon_client::blocks::GameplayProjection>,
     light: LightTables,
@@ -19883,7 +19882,6 @@ fn gameplay_tables(
     Ok(GameplayTables {
         light: light?,
         motion: motion?,
-        behaviour_json,
         facts,
         gameplay_projection,
     })
@@ -19980,7 +19978,6 @@ fn load_resources(
         visibility,
         gameplay:
             GameplayTables {
-                behaviour_json,
                 facts,
                 gameplay_projection,
                 light,
@@ -20063,7 +20060,6 @@ fn load_resources(
                     &root,
                     &resources,
                     &assets,
-                    &behaviour_json,
                     &gameplay_projection,
                     visibility,
                     &progress,
@@ -20092,7 +20088,6 @@ fn load_resources(
             &root,
             &resources,
             &assets,
-            &behaviour_json,
             &gameplay_projection,
             visibility,
             progress,
@@ -20130,7 +20125,6 @@ fn load_world_rest(
     root: &std::path::Path,
     resources: &Resources,
     assets: &Assets,
-    behaviour_json: &serde_json::Value,
     gameplay_projection: &[horizon_client::blocks::GameplayProjection],
     visibility: horizon_world::block_render::FaceVisibility,
     progress: &Progress,
@@ -20156,7 +20150,7 @@ fn load_world_rest(
         Ok((items, recipes, stations))
     };
     let load_behaviours =
-        || Behaviours::load_with_gameplay(registry, root, behaviour_json, gameplay_projection);
+        || Behaviours::load_with_gameplay_on_demand(registry, root, gameplay_projection);
     let load_block_entity_render = || {
         if !draws {
             return Ok(Default::default());
