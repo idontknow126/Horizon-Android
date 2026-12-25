@@ -6,6 +6,25 @@ const DEFAULT_MOBILE_BYTE_LIMIT: u64 = 8 << 20;
 const EXPLICIT_BOOST_THRESHOLD: u64 = 4 << 20;
 const LOW_RAM_THRESHOLD_MIB: u32 = 4608;
 
+/// Section copies are submitted early past this many staged bytes, which
+/// bounds the staging memory frames that are not drawn can hold.
+const SECTION_COPY_LIMIT: u64 = 64 << 20;
+
+/// The submit threshold for the section-copy encoder, adaptive in the frame
+/// time: the fixed 64 MiB steady-state limit holds staged copies back until
+/// the frame ends, which turns a burst of chunk uploads after heavy loading
+/// into one oversized submission on top of an already slow frame. While
+/// frames are severe (>28 ms) or elevated (>20 ms) — the same thresholds
+/// `with_frame_state` budgets by — the copies go out earlier and
+/// progressively instead. `None` (first frame) keeps the steady limit.
+pub fn section_submit_limit(frame_dt: Option<Duration>) -> u64 {
+    match frame_dt {
+        Some(dt) if dt > SEVERE_FRAME_DT => 8 << 20,
+        Some(dt) if dt > ELEVATED_FRAME_DT => 16 << 20,
+        _ => SECTION_COPY_LIMIT,
+    }
+}
+
 /// Frame-time thresholds aligned to real mobile 60 FPS pacing (16.67 ms).
 /// Treating normal 60 FPS frames (>10–14 ms) as "elevated" or "severe" starves
 /// `pending_uploads`, traps `SectionMesh` buffers out of `MeshPool`, and causes
@@ -190,6 +209,19 @@ impl UploadBudget {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn steady_frames_keep_the_fixed_submit_limit() {
+        assert_eq!(section_submit_limit(None), 64 << 20);
+        assert_eq!(section_submit_limit(Some(Duration::from_millis(16))), 64 << 20);
+        assert_eq!(section_submit_limit(Some(Duration::from_millis(20))), 64 << 20);
+    }
+    #[test]
+    fn slow_frames_submit_the_staged_copies_earlier() {
+        assert_eq!(section_submit_limit(Some(Duration::from_millis(21))), 16 << 20);
+        assert_eq!(section_submit_limit(Some(Duration::from_millis(28))), 16 << 20);
+        assert_eq!(section_submit_limit(Some(Duration::from_millis(29))), 8 << 20);
+        assert_eq!(section_submit_limit(Some(Duration::from_millis(500))), 8 << 20);
+    }
     #[test]
     fn mobile_stops_a_backlog_without_starving_large_sections() {
         let mut budget = UploadBudget::new(0, 0, true);
