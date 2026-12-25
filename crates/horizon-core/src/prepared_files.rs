@@ -143,9 +143,9 @@ impl PreparedFiles {
             return Ok(None);
         };
         let entries: Box<[Entry]> = raw_entries
-            .as_chunks::<ENTRY>()
-            .0
-            .iter()
+            // `chunks_exact` rather than `as_chunks` (stable 1.88): the
+            // workspace MSRV is 1.85, and complete chunks are all we read.
+            .chunks_exact(ENTRY)
             .map(|e| {
                 let at = |i: usize, n: usize| {
                     let mut b = [0; 8];

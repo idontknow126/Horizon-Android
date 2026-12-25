@@ -75,6 +75,8 @@ mod books;
 mod bossbars;
 mod breezes;
 mod brush;
+#[cfg(target_os = "android")]
+mod build_mining;
 mod bundles;
 mod campfire;
 mod campfire_douse;
@@ -196,8 +198,6 @@ mod moving_pistons;
 mod music;
 mod names;
 mod narrator;
-#[cfg(target_os = "android")]
-mod build_mining;
 #[cfg(target_os = "android")]
 mod native_builds;
 #[cfg(target_os = "android")]
@@ -2126,6 +2126,32 @@ struct WorldIcon {
     path: PathBuf,
     last_attempt: Option<Instant>,
 }
+/// Reused per-tick buffers for the creature, item and block tick phases:
+/// each phase clears and refills its own, capacity kept, so a steady tick
+/// allocates nothing here.
+#[derive(Default)]
+struct TickScratch {
+    creatures: creatures::CreatureScratch,
+    items: ItemScratch,
+    blocks: BlockScratch,
+}
+
+/// The item tick's scratch (`tick_items`).
+#[derive(Default)]
+struct ItemScratch {
+    removed: Vec<bool>,
+    cells: horizon_client::entities::ItemCells,
+}
+
+/// The block tick's scratch (`tick_blocks`).
+#[derive(Default)]
+struct BlockScratch {
+    ticking: Vec<(i32, i32)>,
+    inside: Vec<BlockPos>,
+    standing: Vec<(BlockPos, bool, f64)>,
+    boat_cells: Vec<BlockPos>,
+    touched: Vec<BlockPos>,
+}
 
 struct Game<'a> {
     /// Shared with an integrated server; `collision` and `motion` borrow from it.
@@ -2644,6 +2670,8 @@ struct Game<'a> {
     spawners: spawner::SpawnerState,
     /// Reused candidate buffers for natural spawning.
     spawn_scratch: natural_spawning::SpawnScratch,
+    /// Reused per-tick buffers for the creature, item and block tick phases.
+    tick_scratch: TickScratch,
     trident_model: Option<horizon_client::mobs::Part>,
     arrow_model: Option<horizon_client::mobs::Part>,
     bee_stinger_model: Option<horizon_client::mobs::Part>,
@@ -3757,11 +3785,9 @@ impl Game<'_> {
         }
         let spectator = self.spectator();
         let sel = self.selected.min(self.inventory.len().saturating_sub(1));
-        let Some(thrown) = horizon_client::items::take_held_drop(
-            &mut self.inventory[sel],
-            all,
-            spectator,
-        ) else {
+        let Some(thrown) =
+            horizon_client::items::take_held_drop(&mut self.inventory[sel], all, spectator)
+        else {
             return;
         };
         self.player_drop(thrown);
@@ -3815,11 +3841,15 @@ impl Game<'_> {
         }
     }
     fn tick_items(&mut self) {
+        let mut scratch = std::mem::take(&mut self.tick_scratch.items);
         let mut items = std::mem::take(&mut self.dropped);
         // ServerLevel.tick: only entities in entity-ticking chunks tick.
         let ticking = self.entity_ticking_area();
-        let mut removed = vec![false; items.len()];
-        let mut cells = horizon_client::entities::ItemCells::new(&items);
+        let mut removed = std::mem::take(&mut scratch.removed);
+        removed.clear();
+        removed.resize(items.len(), false);
+        let mut cells = std::mem::take(&mut scratch.cells);
+        cells.refill(&items);
         let catalog = world_items!(self);
         let max_stack =
             |stack: &ItemStack| catalog.get(&stack.item).map_or(64, |i| i.max_stack).max(1);
@@ -3905,14 +3935,22 @@ impl Game<'_> {
                 cells.remove(i, item.position);
             }
         }
-        let mut removed = removed.into_iter();
-        items.retain(|_| !removed.next().unwrap_or(false));
+        let mut removed_flags = removed.iter();
+        items.retain(|_| !removed_flags.next().copied().unwrap_or(false));
+        scratch.removed = removed;
+        scratch.cells = cells;
+        let mut kept = std::mem::take(&mut scratch.kept);
+        kept.clear();
+        kept.reserve(items.len());
+        self.tick_scratch.items = scratch;
         let Some(p) = self.player.as_ref() else {
             self.dropped = items;
+            self.tick_scratch.items.kept = kept;
             return;
         };
         if p.health.dead_or_dying() || self.spectator() {
             self.dropped = items;
+            self.tick_scratch.items.kept = kept;
             return;
         }
         let w = f64::from(p.dimensions.width) / 2.0;
@@ -3930,8 +3968,7 @@ impl Game<'_> {
         );
         let feet = [p.position.x, p.position.y, p.position.z];
         let own = self.level.ensure_player_uuid();
-        let mut kept = Vec::with_capacity(items.len());
-        for mut item in items {
+        for mut item in items.drain(..) {
             let b = item.bounds();
             let touching = b.min_position().x < max[0]
                 && b.max_position().x > min[0]
@@ -3995,6 +4032,9 @@ impl Game<'_> {
             kept.push(item);
         }
         self.dropped = kept;
+        // The drained buffer becomes the next tick's `kept`: the two swap
+        // roles every tick, so neither is ever reallocated.
+        self.tick_scratch.items.kept = items;
     }
     /// Run vanilla block behaviour against the world through `LevelAccess`.
     fn with_level<R>(
@@ -4350,25 +4390,22 @@ impl Game<'_> {
         let bounds = levels.random_tick_bounds();
         // Keep the world map's chunk order, including empty chunks
         // (tick_chunk_random still draws for precipitation in those).
-        let ticking: Vec<_> = self
-            .world
-            .chunks
-            .keys()
-            .copied()
-            .filter(|&(x, z)| {
-                if let Some((min_x, min_z, max_x, max_z)) = bounds
-                    && (x < min_x || x > max_x || z < min_z || z > max_z)
-                {
-                    return false;
-                }
-                levels.random_ticking(x, z) && ticking_chunk(&self.world, x, z)
-            })
-            .collect();
+        let mut ticking = std::mem::take(&mut self.tick_scratch.blocks.ticking);
+        ticking.clear();
+        ticking.extend(self.world.chunks.keys().copied().filter(|&(x, z)| {
+            if let Some((min_x, min_z, max_x, max_z)) = bounds
+                && (x < min_x || x > max_x || z < min_z || z > max_z)
+            {
+                return false;
+            }
+            levels.random_ticking(x, z) && ticking_chunk(&self.world, x, z)
+        }));
         // Entity.checkInsideBlocks for the plates, tripwires, detector rails and
         // buttons under the players (the host and the LAN guests), the minecarts
         // and the arrows (the mobs and other entities are added in `with_level`
         // below).
-        let mut inside = Vec::new();
+        let mut inside = std::mem::take(&mut self.tick_scratch.blocks.inside);
+        inside.clear();
         let guests = self.lan_block_trigger_boxes();
         let boxes = self
             .player
@@ -4420,7 +4457,8 @@ impl Game<'_> {
         // BigDripleafBlock.entityInside also asks whether the player stands on
         // the ground and how high its feet are: the leaves its box's feet
         // layer is inside (the host and the LAN guests).
-        let mut standing = Vec::new();
+        let mut standing = std::mem::take(&mut self.tick_scratch.blocks.standing);
+        standing.clear();
         let feet = self
             .player
             .iter()
@@ -4445,9 +4483,11 @@ impl Game<'_> {
                 }
             }
         }
+        let mut boat_cells = std::mem::take(&mut self.tick_scratch.blocks.boat_cells);
+        let mut touched = std::mem::take(&mut self.tick_scratch.blocks.touched);
         self.with_level(|b, level, ticks| {
             // LilyPadBlock.entityInside: a boat inside a lily pad breaks it.
-            let mut boat_cells: Vec<BlockPos> = Vec::new();
+            boat_cells.clear();
             for bounds in level.boat_trigger_boxes() {
                 let (lo, hi) = (bounds.min_position(), bounds.max_position());
                 for x in (lo.x + 1e-7).floor() as i32..=(hi.x - 1e-7).floor() as i32 {
@@ -4458,11 +4498,11 @@ impl Game<'_> {
                     }
                 }
             }
-            for pos in boat_cells {
+            for pos in boat_cells.drain(..) {
                 b.boat_inside(level, ticks, pos);
             }
             // The mobs and the other entities (items, orbs, projectiles...) too.
-            let mut touched: Vec<BlockPos> = Vec::new();
+            touched.clear();
             for bounds in level.mob_trigger_boxes().chain(level.other_trigger_boxes()) {
                 let (lo, hi) = (bounds.min_position(), bounds.max_position());
                 for x in (lo.x + 1e-7).floor() as i32..=(hi.x - 1e-7).floor() as i32 {
@@ -4475,13 +4515,17 @@ impl Game<'_> {
             }
             touched.sort_unstable_by_key(|p| (p.x, p.y, p.z));
             touched.dedup();
-            for pos in inside.into_iter().chain(touched) {
+            for pos in inside.drain(..).chain(touched.drain(..)) {
                 b.entity_inside(level, ticks, pos);
             }
-            for (pos, on_ground, feet_y) in standing {
+            for (pos, on_ground, feet_y) in standing.drain(..) {
                 b.entity_on_big_dripleaf(level, ticks, pos, on_ground, feet_y);
             }
         });
+        self.tick_scratch.blocks.boat_cells = boat_cells;
+        self.tick_scratch.blocks.touched = touched;
+        self.tick_scratch.blocks.inside = inside;
+        self.tick_scratch.blocks.standing = standing;
         self.process_level_events()?;
         // ServerLevel.tick: a Debug world runs no scheduled block or fluid ticks, and
         // ServerChunkCache.tickChunks no random ticks.
@@ -4494,7 +4538,7 @@ impl Game<'_> {
             // after a block changed.
             let mut sections = Vec::new();
             horizon_client::spans::time("random_ticks", || {
-                for (x, z) in ticking.into_iter().filter(|_| !debug) {
+                for (x, z) in ticking.iter().copied().filter(|_| !debug) {
                     let mut read = None;
                     let pos = horizon_core::position::ChunkPos::new(x, z);
                     b.tick_chunk_random_masked(level, ticks, pos, |level, from| {
@@ -4521,6 +4565,7 @@ impl Game<'_> {
             b.run_block_events(level, ticks);
             b.tick_block_entities(level, ticks);
         });
+        self.tick_scratch.blocks.ticking = ticking;
         // `PistonMovingBlockEntity.tick` pushes what its block just ran into,
         // with the progress it is about to take.
         let pushes = std::mem::take(&mut self.block_ticks.piston_pushes);
@@ -7032,7 +7077,8 @@ impl Game<'_> {
             [player.position.x, player.position.y, player.position.z],
         );
         if !riding {
-            let pre_wind_vy = if grounded && keys.jump && !player.flying && player.velocity.y > 0.45 {
+            let pre_wind_vy = if grounded && keys.jump && !player.flying && player.velocity.y > 0.45
+            {
                 Some(player.velocity.y)
             } else {
                 None
@@ -10545,8 +10591,7 @@ impl Game<'_> {
                 &mut out,
             );
         }
-        let item_fire_range =
-            entity_culling::default_range(glam::DVec3::splat(0.25), view_scale);
+        let item_fire_range = entity_culling::default_range(glam::DVec3::splat(0.25), view_scale);
         for item in &self.dropped {
             if item.fire_ticks > 0
                 && self.standing_entity_in_view(
@@ -10586,21 +10631,9 @@ impl Game<'_> {
                 let scale = if stand.small { 0.5 } else { 1.0 };
                 let at = stand.render_position(alpha);
                 let (sw, sh) = (0.5 * f64::from(scale), 1.975 * f64::from(scale));
-                let range = entity_culling::default_range(
-                    glam::DVec3::new(sw, sh, sw),
-                    view_scale,
-                );
+                let range = entity_culling::default_range(glam::DVec3::new(sw, sh, sw), view_scale);
                 let pos = entity_culling::at(at);
-                if !self.standing_entity_in_view(
-                    camera,
-                    pos,
-                    pos,
-                    alpha,
-                    sw,
-                    sh,
-                    range,
-                    0.5,
-                ) {
+                if !self.standing_entity_in_view(camera, pos, pos, alpha, sw, sh, range, 0.5) {
                     continue;
                 }
                 horizon_client::fire_render::flames(
@@ -10900,8 +10933,7 @@ impl Game<'_> {
         // Falling blocks use their baked model, including non-cubic shapes.
         if !self.falling.is_empty() {
             self.mark_entity(out.len(), "minecraft:falling_block");
-            let falling_range =
-                entity_culling::default_range(glam::DVec3::splat(0.98), view_scale);
+            let falling_range = entity_culling::default_range(glam::DVec3::splat(0.98), view_scale);
             let falling_range_sq = falling_range * falling_range;
             for f in &self.falling {
                 let rel = glam::DVec3::new(f.position.x, f.position.y, f.position.z) - camera;
@@ -10932,17 +10964,17 @@ impl Game<'_> {
                 let tables = &self.pack.context.tables;
                 let p = f.model_origin(alpha, |state, x, z| tables.offset(state, x, z)) - camera;
                 let o = p.as_vec3();
-            let light = self.world.light(x, y + 1, z);
-            let packed = (u32::from(light >> 4) * 16) | ((u32::from(light & 15) * 16) << 8);
-            let start = out.len();
-            self.block_model_vertices(
-                f.state,
-                horizon_core::random::position_seed(f.start_pos),
-                glam::Mat4::from_translation(o),
-                packed,
-                false,
-                &mut out,
-            );
+                let light = self.world.light(x, y + 1, z);
+                let packed = (u32::from(light >> 4) * 16) | ((u32::from(light & 15) * 16) << 8);
+                let start = out.len();
+                self.block_model_vertices(
+                    f.state,
+                    horizon_core::random::position_seed(f.start_pos),
+                    glam::Mat4::from_translation(o),
+                    packed,
+                    false,
+                    &mut out,
+                );
                 let tint = horizon_client::mobs::render::abgr(tint);
                 for vertex in &mut out[start..] {
                     vertex.color = horizon_client::hud_layout::multiply(vertex.color, tint);
@@ -12373,7 +12405,10 @@ impl Game<'_> {
             .zip(slots)
             .map(|(s, n)| (s.as_ref(), n))
             .collect();
-        equipped.push((self.inventory.get(self.selected).and_then(Option::as_ref), "mainhand"));
+        equipped.push((
+            self.inventory.get(self.selected).and_then(Option::as_ref),
+            "mainhand",
+        ));
         equipped.push((self.offhand.as_ref(), "offhand"));
         for (stack, slot) in equipped {
             let Some(info) = stack.and_then(|s| world_items!(self).get(&s.item)) else {
@@ -16037,7 +16072,10 @@ impl Game<'_> {
                 std::mem::swap(&mut self.offhand, &mut self.inventory[sel]);
                 self.hand_stack_replaced(self.selected);
                 self.hand_stack_replaced(shield::OFFHAND_SLOT);
-                let (offhand, main) = (self.offhand.clone(), self.inventory.get(self.selected).cloned().flatten());
+                let (offhand, main) = (
+                    self.offhand.clone(),
+                    self.inventory.get(self.selected).cloned().flatten(),
+                );
                 self.player_on_equip("offhand", main.as_ref(), offhand.as_ref());
                 self.player_on_equip("mainhand", offhand.as_ref(), main.as_ref());
                 self.using = None;
@@ -19092,6 +19130,7 @@ impl<'a> Game<'a> {
             creaking: Default::default(),
             spawners: Default::default(),
             spawn_scratch: Default::default(),
+            tick_scratch: Default::default(),
             trident_model: prepared.trident_model,
             arrow_model: prepared.arrow_model,
             bee_stinger_model: prepared.bee_stinger_model,

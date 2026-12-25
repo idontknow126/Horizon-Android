@@ -414,10 +414,16 @@ pub struct ItemCells {
 impl ItemCells {
     pub fn new(items: &[ItemEntity]) -> Self {
         let mut cells = Self::default();
-        for (i, item) in items.iter().enumerate() {
-            cells.add(i, item.position);
-        }
+        cells.refill(items);
         cells
+    }
+    /// Clears and refills for a new tick's items, the map's and each cell's
+    /// capacity kept (`new` without the reallocation).
+    pub fn refill(&mut self, items: &[ItemEntity]) {
+        self.cells.clear();
+        for (i, item) in items.iter().enumerate() {
+            self.add(i, item.position);
+        }
     }
     fn cell(p: Vec3) -> (i32, i32, i32) {
         (p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32)
@@ -2058,5 +2064,55 @@ mod unstuck_tests {
         assert!(free(&solid, ExperienceOrb::box_at(at)));
         // Nothing to move for: the spawn sites keep the position as given.
         assert_eq!(ExperienceOrb::unstuck(at, &BORDER, shapes(&solid)), None);
+    }
+}
+
+#[cfg(test)]
+mod item_cells_tests {
+    use super::*;
+
+    fn item(id: u32, at: Vec3) -> ItemEntity {
+        ItemEntity {
+            health: 0,
+            fire_ticks: 0,
+            id,
+            stack: ItemStack::default(),
+            thrower: None,
+            target: None,
+            position: at,
+            previous: at,
+            velocity: Vec3::new(0.0, 0.0, 0.0),
+            on_ground: false,
+            age: 0,
+            pickup_delay: 0,
+            bob_offset: 0.0,
+            ticks: 0,
+            needs_sync: false,
+        }
+    }
+
+    /// `refill` on a reused instance rebuilds exactly what `new` builds,
+    /// including after cells were removed from: same membership, order
+    /// included.
+    #[test]
+    fn refill_matches_new_on_reused_cells() {
+        let first = [
+            item(0, Vec3::new(0.0, 0.0, 0.0)),
+            item(1, Vec3::new(0.0, 0.0, 0.0)),
+            item(2, Vec3::new(5.0, -3.0, 7.0)),
+        ];
+        let mut cells = ItemCells::new(&first);
+        // A reuse cycle: everything gone, a different set over the same and
+        // fresh cells.
+        let second = [
+            item(3, Vec3::new(0.0, 0.0, 0.0)),
+            item(4, Vec3::new(5.0, -3.0, 7.0)),
+            item(5, Vec3::new(5.0, -3.0, 8.0)),
+        ];
+        cells.refill(&second);
+        assert_eq!(cells.cells, ItemCells::new(&second).cells);
+        // ... and back again, the first set's cells returning whole.
+        cells.refill(&first);
+        assert_eq!(cells.cells, ItemCells::new(&first).cells);
     }
 }
