@@ -507,20 +507,21 @@ fn main() -> io::Result<()> {
                     entity_collision_bounds(movement, b, max_step),
                 )?;
                 let mut queries = Vec::new();
-                let result = resolve_step_movement(movement, b, max_step, grounded, |query| {
-                    let blocks = if queries.is_empty() {
-                        &initial
-                    } else {
-                        &stepping
-                    };
-                    queries.push(query);
-                    let mut selected = entities.clone();
-                    if border >= 0 {
-                        selected.push(&shapes[border as usize]);
-                    }
-                    selected.extend(blocks.iter().copied());
-                    selected
-                });
+                let result =
+                    resolve_step_movement(movement, b, max_step, grounded, |query, selected| {
+                        let blocks = if queries.is_empty() {
+                            &initial
+                        } else {
+                            &stepping
+                        };
+                        queries.push(query);
+                        selected.clear();
+                        selected.extend(entities.iter().copied());
+                        if border >= 0 {
+                            selected.push(&shapes[border as usize]);
+                        }
+                        selected.extend(blocks.iter().copied());
+                    });
                 for query in &queries {
                     aabb(&mut out, "block-query", *query)?;
                 }

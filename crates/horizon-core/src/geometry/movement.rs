@@ -28,35 +28,42 @@ pub fn entity_collision_bounds(movement: Vec3, aabb: Aabb, max_step: f32) -> Aab
 /// including the previously selected entity shapes, applicable world border,
 /// and context-dependent block shapes in vanilla order. It is called for the
 /// initial movement (unless its squared length is zero), then at most once
-/// more if stepping is eligible. Entity collision selection and movement's
-/// grounding/velocity/inside-block side effects belong to the caller.
+/// more if stepping is eligible. The collider buffer is reused across those
+/// calls and NOT cleared between them: `collect` decides what to keep from
+/// the previous query, so it must clear or truncate before refilling. Entity
+/// collision selection and movement's grounding/velocity/inside-block side
+/// effects belong to the caller.
 pub fn resolve_step_movement<'s>(
     movement: Vec3,
     aabb: Aabb,
     max_step: f32,
     on_ground: bool,
-    mut collect: impl FnMut(Aabb) -> Vec<&'s VoxelShape>,
+    mut collect: impl FnMut(Aabb, &mut Vec<&'s VoxelShape>),
 ) -> Vec3 {
-    try_resolve_step_movement(movement, aabb, max_step, on_ground, |bounds| {
-        Ok::<_, std::convert::Infallible>(collect(bounds))
+    try_resolve_step_movement(movement, aabb, max_step, on_ground, |bounds, shapes| {
+        collect(bounds, shapes);
+        Ok::<_, std::convert::Infallible>(())
     })
     .unwrap_or_else(|never| match never {})
 }
 
 /// The same movement/step decision with fallible, owned or borrowed collider
-/// collections. A provider failure stops before the next query and returns no
-/// movement result. Existing world-query side effects are not rolled back.
+/// collections. `collect` fills the reused buffer in place (see
+/// `resolve_step_movement`: the buffer is not cleared between queries). A
+/// provider failure stops before the next query and returns no movement
+/// result. Existing world-query side effects are not rolled back.
 pub fn try_resolve_step_movement<S: std::borrow::Borrow<VoxelShape>, E>(
     movement: Vec3,
     aabb: Aabb,
     max_step: f32,
     on_ground: bool,
-    mut collect: impl FnMut(Aabb) -> Result<Vec<S>, E>,
+    mut collect: impl FnMut(Aabb, &mut Vec<S>) -> Result<(), E>,
 ) -> Result<Vec3, E> {
+    let mut shapes: Vec<S> = Vec::new();
     let resolved = if movement.length_squared() == 0.0 {
         movement
     } else {
-        let shapes = collect(aabb.expand_towards(movement))?;
+        collect(aabb.expand_towards(movement), &mut shapes)?;
         resolve_borrowed_shape_movement(movement, aabb, &shapes)
     };
     let landed = movement.y != resolved.y && movement.y < 0.0;
@@ -73,7 +80,7 @@ pub fn try_resolve_step_movement<S: std::borrow::Borrow<VoxelShape>, E>(
         if !landed {
             query = query.expand_towards(Vec3::new(0.0, -(1.0e-5_f32 as f64), 0.0));
         }
-        let shapes = collect(query)?;
+        collect(query, &mut shapes)?;
         for height in borrowed_step_heights(step_box, &shapes, max_step, resolved.y as f32) {
             let candidate = resolve_borrowed_shape_movement(
                 Vec3::new(movement.x, height as f64, movement.z),
@@ -208,16 +215,16 @@ mod tests {
         let b = Aabb::new(Vec3::new(-0.6, 0.0, 0.2), Vec3::new(-0.2, 1.8, 0.8));
         let requested = Vec3::new(1.0, 0.0, 0.0);
         let mut queries = Vec::new();
-        let result = resolve_step_movement(requested, b, 0.6, true, |query| {
+        let result = resolve_step_movement(requested, b, 0.6, true, |query, shapes| {
             queries.push(query);
-            vec![&ledge]
+            shapes.push(&ledge);
         });
         assert_eq!(result, Vec3::new(1.0, 0.5, 0.0));
         assert_eq!(queries.len(), 2);
         assert_eq!(queries[0], b.expand_towards(requested));
         assert_eq!(queries[1].min(Axis::Y), -(1.0e-5_f32 as f64));
         assert_eq!(
-            resolve_step_movement(requested, b, 0.6, false, |_| vec![&ledge]),
+            resolve_step_movement(requested, b, 0.6, false, |_, shapes| shapes.push(&ledge)),
             Vec3::new(0.2, 0.0, 0.0)
         );
     }
@@ -227,7 +234,7 @@ mod tests {
         let b = Aabb::block(BlockPos::default());
         let requested = Vec3::new(-0.0, 1e-200, -0.0);
         assert_eq!(
-            resolve_step_movement(requested, b, 0.6, true, |_| panic!("unexpected query")),
+            resolve_step_movement(requested, b, 0.6, true, |_, _| panic!("unexpected query")),
             requested
         );
     }
@@ -253,16 +260,22 @@ mod fallible_tests {
         let ledge = VoxelShape::from_box(Aabb::new(Vec3::ZERO, Vec3::new(1.0, 0.5, 1.0))).unwrap();
         for fail in [0, 1] {
             let mut queries = 0;
-            let result =
-                try_resolve_step_movement(Vec3::new(1.0, 0.0, 0.0), bounds, 0.6, true, |_| {
+            let result = try_resolve_step_movement(
+                Vec3::new(1.0, 0.0, 0.0),
+                bounds,
+                0.6,
+                true,
+                |_, shapes| {
                     let call = queries;
                     queries += 1;
                     if call == fail {
                         Err(call)
                     } else {
-                        Ok(vec![ledge.clone()])
+                        shapes.push(ledge.clone());
+                        Ok(())
                     }
-                });
+                },
+            );
             assert_eq!(result, Err(fail));
             assert_eq!(queries, fail + 1);
         }
@@ -271,7 +284,7 @@ mod fallible_tests {
             bounds,
             0.6,
             true,
-            |_| -> Result<Vec<VoxelShape>, ()> {
+            |_, _: &mut Vec<VoxelShape>| -> Result<(), ()> {
                 panic!("zero movement must skip shape collection")
             },
         )
