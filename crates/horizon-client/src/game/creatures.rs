@@ -6842,7 +6842,7 @@ mod pearl_tests {
                 world.set(x, 4, z, water).unwrap();
             }
         }
-        let lid_openers = std::collections::HashMap::new();
+        let lid_openers = horizon_client::fast_hash::FxHashMap::default();
         let w = MobWorld {
             teams: Default::default(),
             world: &world,

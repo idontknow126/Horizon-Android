@@ -428,7 +428,7 @@ pub(crate) fn with_built_test_world(
     let air = registry.default_state("minecraft:air").unwrap();
     let mut world = crate::world::World::new(air, 0);
     build(&mut world, registry);
-    let lid_openers = std::collections::HashMap::new();
+    let lid_openers = crate::fast_hash::FxHashMap::default();
     let w = MobWorld {
         teams: Default::default(),
         world: &world,

@@ -2362,7 +2362,7 @@ pub struct MobWorld<'a> {
     /// Item data (max stack sizes), when the host has it.
     pub items: Option<&'a crate::items::Items>,
     /// `ChestBlockEntity.getOpenCount`: the players with each chest open.
-    pub lid_openers: &'a HashMap<(i32, i32, i32), i32>,
+    pub lid_openers: &'a crate::fast_hash::FxHashMap<(i32, i32, i32), i32>,
     /// What a content mod's effects do, on a server (None on a client).
     pub mod_effects: Option<&'a dyn ModEffectTicks>,
 }

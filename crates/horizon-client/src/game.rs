@@ -935,7 +935,7 @@ struct GameLevel<'w> {
     tickets: horizon_client::ticket_levels::Levels,
     random_tick_sections: &'w mut horizon_client::random_tick_sections::RandomTickSections,
     /// Players with each chest open (a trapped chest's signal).
-    lid_openers: &'w HashMap<(i32, i32, i32), i32>,
+    lid_openers: &'w horizon_client::fast_hash::FxHashMap<(i32, i32, i32), i32>,
     /// `Level.isClientSide`: a client's copy of the level (a guest of a LAN
     /// world, a window on its server thread, a dedicated server's client).
     client_side: bool,
@@ -2205,7 +2205,7 @@ struct Game<'a> {
     lod_observe: horizon_client::fast_hash::FxHashSet<(i32, i32)>,
     /// Beacon beam sections kept after their chunk unloads, so far terrain
     /// LOD still draws their beams (`beacon_geometry` refreshes them).
-    far_beacons: HashMap<(i32, i32, i32), Vec<(u32, i32)>>,
+    far_beacons: horizon_client::fast_hash::FxHashMap<(i32, i32, i32), Vec<(u32, i32)>>,
     /// The detail revision, centre and radius `Lod::update` last had covered for.
     lod_covered_at: Option<(u64, (i32, i32), i32)>,
     options: Options,
@@ -2609,7 +2609,7 @@ struct Game<'a> {
     cushion_model: Option<horizon_client::mobs::Part>,
     carts: Vec<minecarts::Minecart>,
     /// Songs playing from jukeboxes (tracked sound handles).
-    jukebox_sounds: HashMap<(i32, i32, i32), u64>,
+    jukebox_sounds: horizon_client::fast_hash::FxHashMap<(i32, i32, i32), u64>,
     bolts: Vec<lightning::Bolt>,
     maps: maps::Maps,
     /// The ender dragon fight (game/dragon.rs).
@@ -2676,7 +2676,7 @@ struct Game<'a> {
     arrow_model: Option<horizon_client::mobs::Part>,
     bee_stinger_model: Option<horizon_client::mobs::Part>,
     tnts: Vec<tnt::PrimedTnt>,
-    hoppers: HashMap<(i32, i32, i32), machines::HopperState>,
+    hoppers: horizon_client::fast_hash::FxHashMap<(i32, i32, i32), machines::HopperState>,
     /// The screen of a mod block's menu open on this client (`native_screen`).
     mod_screen: Option<native_hooks::OpenNativeScreen>,
     /// Where item entities are, while the block entities tick (hoppers).
@@ -2771,7 +2771,7 @@ struct Game<'a> {
     /// The game tests read so far, by id (the test instance registry).
     test_defs: std::cell::RefCell<HashMap<String, Option<test_instances::TestDef>>>,
     /// `GameTestBlockHighlightRenderer.markers`: block, text, removal time.
-    test_highlights: HashMap<(i32, i32, i32), (String, std::time::Instant)>,
+    test_highlights: horizon_client::fast_hash::FxHashMap<(i32, i32, i32), (String, std::time::Instant)>,
     /// `GameTestTicker.SINGLETON`: the game tests running on this server.
     game_tests: game_tests::GameTests,
     /// KeyboardHandler's debug key state (game/debug_keys.rs), the physical
@@ -2855,7 +2855,7 @@ struct Game<'a> {
     lan_global_events: Vec<(i32, [i32; 3], i32)>,
     /// `ContainerOpenersCounter`: how many players (the host and the guests)
     /// have each chest open.
-    lid_openers: HashMap<(i32, i32, i32), i32>,
+    lid_openers: horizon_client::fast_hash::FxHashMap<(i32, i32, i32), i32>,
     lan_acting: Option<u32>,
     /// The block the acting player is breaking (`break_block`): its destroy
     /// event, and the ones before it, are the player's own (`Level.levelEvent`
@@ -18841,7 +18841,7 @@ impl<'a> Game<'a> {
             streaming,
             lod: None,
             lod_source_attempted: false,
-            far_beacons: HashMap::new(),
+            far_beacons: horizon_client::fast_hash::FxHashMap::default(),
             lod_observe: Default::default(),
             lod_covered_at: None,
             options,
@@ -19086,7 +19086,7 @@ impl<'a> Game<'a> {
             crystal_model: prepared.crystal_model,
             cushion_model: prepared.cushion_model,
             carts: Vec::new(),
-            jukebox_sounds: HashMap::new(),
+            jukebox_sounds: horizon_client::fast_hash::FxHashMap::default(),
             bolts: Vec::new(),
             maps: maps::Maps::default(),
             fight: dragon::Fight::default(),
@@ -19135,7 +19135,7 @@ impl<'a> Game<'a> {
             arrow_model: prepared.arrow_model,
             bee_stinger_model: prepared.bee_stinger_model,
             tnts: Vec::new(),
-            hoppers: HashMap::new(),
+            hoppers: horizon_client::fast_hash::FxHashMap::default(),
             mod_screen: None,
             item_columns: None,
             creative_screen: prepared.creative_screen,
@@ -19186,7 +19186,7 @@ impl<'a> Game<'a> {
             block_editor: None,
             structure_templates: HashMap::new(),
             test_defs: std::cell::RefCell::new(HashMap::new()),
-            test_highlights: HashMap::new(),
+            test_highlights: horizon_client::fast_hash::FxHashMap::default(),
             game_tests: game_tests::GameTests::default(),
             friends: None,
             debug_keys: Default::default(),
@@ -19226,7 +19226,7 @@ impl<'a> Game<'a> {
             known_movement: Vec3::ZERO,
             kinetic_feedback: HashMap::new(),
             lan_global_events: Vec::new(),
-            lid_openers: HashMap::new(),
+            lid_openers: horizon_client::fast_hash::FxHashMap::default(),
             lan_acting: None,
             lan_break_pos: None,
             guest_packets: Vec::new(),

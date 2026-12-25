@@ -191,7 +191,7 @@ mod tests {
         let collision = crate::collisions::load(&root, registry).unwrap();
         let air = registry.default_state("minecraft:air").unwrap();
         let world = crate::world::World::new(air, 0);
-        let lid_openers = std::collections::HashMap::new();
+        let lid_openers = crate::fast_hash::FxHashMap::default();
         let w = MobWorld {
             teams: Default::default(),
             world: &world,
