@@ -3842,6 +3842,8 @@ impl Game<'_> {
     }
     fn tick_items(&mut self) {
         let mut scratch = std::mem::take(&mut self.tick_scratch.items);
+        // Deliberate break to verify the android-check gate fails (never merge).
+        let _ = scratch.kept.len();
         let mut items = std::mem::take(&mut self.dropped);
         // ServerLevel.tick: only entities in entity-ticking chunks tick.
         let ticking = self.entity_ticking_area();
