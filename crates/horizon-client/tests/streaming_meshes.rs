@@ -12,6 +12,7 @@ use horizon_client::{
     light::LightTables,
     mesher::{MeshTables, Mesher, Region, SectionMesh, borrow},
     models,
+    section_mask::SectionMask,
     streaming::{ChunkGenerator, Proto, Streaming, WorkerContext},
     world::World,
 };
@@ -247,3 +248,128 @@ fn relit_columns_keep_every_mesh_current() {
         }
     }
 }
+
+/// A generated column, still unlit, with the cave-and-roof terrain: walking
+/// into new terrain first lights it beside columns that are already meshed.
+struct Caves {
+    stone: u32,
+    glowstone: u32,
+}
+
+impl ChunkGenerator for Caves {
+    type Worker = ();
+    fn worker(&self) {}
+    fn load(&self, _: i32, _: i32) -> Option<Chunk> {
+        None
+    }
+    fn proto(&self, _: &mut (), x: i32, z: i32) -> Proto {
+        Box::new((x, z))
+    }
+    fn decorates(&self) -> bool {
+        true
+    }
+    fn decorate(&self, _: &mut (), _: &mut [Proto; 9]) {}
+    fn is_decorated(&self, proto: &Proto) -> bool {
+        proto.downcast_ref::<(i32, i32)>().is_some()
+    }
+    fn finish(&self, proto: Proto) -> Chunk {
+        let (x, z) = *proto.downcast::<(i32, i32)>().unwrap();
+        roofed(x, z, self.stone, self.glowstone)
+    }
+    /// The terrain sits in sections 7 (stone floor, y 62) and 8 (roof, y 64).
+    fn non_air_sections(&self, proto: &Proto) -> Option<SectionMask> {
+        proto.downcast_ref::<(i32, i32)>()?;
+        Some(SectionMask::from_iter([7, 8]))
+    }
+}
+
+/// Walking into new terrain first lights it beside meshed columns: every
+/// uploaded mesh must still match the world once the lights settle (#D2) —
+/// the diff-based first-light marking must never leave a stale-lit mesh.
+#[test]
+fn first_lit_columns_keep_every_mesh_current() {
+    let Some(root) = resources() else {
+        return;
+    };
+    let assets = Arc::new(Assets::load(&root).unwrap());
+    let render = Arc::new(assets.reload(&root).unwrap());
+    let facts = BlockFacts::load(&root, assets.registry).unwrap();
+    let visibility = models::load_visibility(&root, assets.registry).unwrap();
+    let context = Arc::new(WorkerContext {
+        tables: Arc::new(MeshTables::new(&assets, &render, &facts, visibility).unwrap()),
+        light: Arc::new(LightTables::load(&root, assets.registry, &facts).unwrap()),
+        biomes: Arc::new(Biomes::load(&root).unwrap()),
+        assets: assets.clone(),
+        render: render.clone(),
+    });
+    let state = |name: &str| assets.registry.default_state(name).unwrap().0;
+    let mut streaming = Streaming::new(
+        Arc::new(Caves {
+            stone: state("minecraft:stone"),
+            glowstone: state("minecraft:glowstone"),
+        }),
+        context.clone(),
+        2,
+    );
+    streaming.radius = 3;
+    let mut world = World::new(BlockStateId(0), 0);
+    let mut meshes: HashMap<(i32, i32, i32), SectionMesh> = HashMap::new();
+    let mut settle = |streaming: &mut Streaming, world: &mut World| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut quiet = 0;
+        while quiet < 40 {
+            assert!(Instant::now() < deadline, "streaming never settled");
+            let (uploads, _) = streaming.update(world);
+            let idle = uploads.is_empty() && streaming.pending() == 0;
+            meshes.extend(uploads);
+            thread::sleep(Duration::from_millis(5));
+            quiet = if idle { quiet + 1 } else { 0 };
+        }
+    };
+    settle(&mut streaming, &mut world);
+    // Walk two columns: the new terrain generates unlit and first lights
+    // beside columns that are already meshed.
+    streaming.center = (2, 0);
+    settle(&mut streaming, &mut world);
+    // Every uploaded mesh must equal a fresh one from the settled world.
+    let mut checked = 0;
+    for (&(x, sy, z), mesh) in &meshes {
+        let region: Region = std::array::from_fn(|dz| {
+            std::array::from_fn(|dx| {
+                world
+                    .chunks
+                    .get(&(x + dx as i32 - 1, z + dz as i32 - 1))
+                    .cloned()
+            })
+        });
+        let mut mesher = Mesher {
+            nether_shading: false,
+            shader_pack_lighting: false,
+            zoom: BiomeZoom::new(0),
+            blend_radius: 2,
+            smooth_lighting: true,
+            cutout_leaves: true,
+            assets: &context.assets,
+            render: &context.render,
+            tables: &context.tables,
+            biomes: &context.biomes,
+            visibility: context.tables.visibility.clone(),
+        };
+        // The workers sort solid quads by side, as uploads expect.
+        let mut fresh = mesher.mesh(&borrow(&region), sy);
+        fresh.sort_solid();
+        let bytes = |m: &SectionMesh| {
+            [
+                bytemuck::cast_slice::<_, u8>(&m.solid).to_vec(),
+                bytemuck::cast_slice::<_, u8>(&m.translucent).to_vec(),
+            ]
+        };
+        assert!(
+            bytes(mesh) == bytes(&fresh) && mesh.visibility == fresh.visibility,
+            "section {x} {sy} {z} kept a stale mesh after its neighbour first lit"
+        );
+        checked += 1;
+    }
+    assert!(checked > 0, "no meshes to check");
+}
+
