@@ -610,8 +610,9 @@ pub fn apply_lighting(chunk: &mut Chunk, lights: Vec<Light>) {
     crate::chunk::share_uniform(&mut chunk.sections);
 }
 
-/// `apply_lighting` for a chunk lit before: writes only the sections whose
-/// light changed and adds the cells that changed to `changed`.
+/// Applies a light job's result, recording every cell whose stored light
+/// changed (first lighting and relights alike): writes only the sections
+/// whose light changed and adds the cells that changed to `changed`.
 pub fn apply_relighting(chunk: &mut Chunk, lights: Vec<Light>, changed: &mut LightChanges) {
     changed.keyed(chunk.layout());
     for (sy, (section, light)) in chunk.sections.iter_mut().zip(lights).enumerate() {
@@ -2399,4 +2400,155 @@ mod tests {
             }
         }
     }
+
+    /// First lighting dirties exactly the sections whose meshes sample a
+    /// changed light value: every section holding a changed cell and every
+    /// section within one block of one, nothing else. Checked against an
+    /// independent brute force of the one-block reach (a mesh samples light
+    /// from neighbouring blocks, so a section is current unless a cell within
+    /// one block of it changed) over randomized stored/new packed light —
+    /// a full-array diff cannot under-mark by construction.
+    #[test]
+    fn first_light_dirty_set_is_the_changed_cells_reach() {
+        let layout = ColumnLayout::VANILLA;
+        let sections = layout.sections();
+        struct Xor(u64);
+        impl Xor {
+            fn next(&mut self) -> u64 {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                self.0
+            }
+            /// Random packed light: uniform or full, as stored sections look.
+            fn light(&mut self) -> Light {
+                if self.next() & 1 == 0 {
+                    Light::Uniform(self.next() as u8)
+                } else {
+                    let mut a = [0u8; 4096];
+                    for v in a.iter_mut() {
+                        *v = (self.next() >> 24) as u8;
+                    }
+                    Light::Full(Box::new(a))
+                }
+            }
+        }
+        let mut rng = Xor(0x9E37_79B9_7F4A_7C15);
+        for _ in 0..8 {
+            // Stored light: as a saved or a generated-unlit column looks.
+            let mut chunk = Chunk::with_layout(0, 0, layout);
+            for s in chunk.sections.iter_mut() {
+                Arc::make_mut(s).light = rng.light();
+            }
+            let old: Vec<Light> = chunk.sections.iter().map(|s| s.light.clone()).collect();
+            let new: Vec<Light> = (0..sections).map(|_| rng.light()).collect();
+            let mut changed = LightChanges::default();
+            apply_relighting(&mut chunk, new.clone(), &mut changed);
+            let mut marked = std::collections::HashSet::new();
+            changed.dirty_sections(|p| {
+                marked.insert(p);
+            });
+            // Brute force: a changed cell (lx, ly, lz) of section `si` reaches
+            // every section within one block of it.
+            let mut expected = std::collections::HashSet::new();
+            for (si, (o, n)) in old.iter().zip(&new).enumerate() {
+                for i in 0..4096usize {
+                    if o.get(i) == n.get(i) {
+                        continue;
+                    }
+                    let (lx, ly, lz) = ((i & 15) as i32, (i >> 8) as i32, ((i >> 4) & 15) as i32);
+                    for dx in [-1i32, 0, 1] {
+                        if dx == -1 && lx != 0 || dx == 1 && lx != 15 {
+                            continue;
+                        }
+                        for dz in [-1i32, 0, 1] {
+                            if dz == -1 && lz != 0 || dz == 1 && lz != 15 {
+                                continue;
+                            }
+                            for (dy, low, high) in [(-1, ly == 0, false), (0, true, true), (1, false, ly == 15)] {
+                                if !(low || high || dy == 0) {
+                                    continue;
+                                }
+                                let s = si as i32 + dy;
+                                if (0..sections as i32).contains(&s) {
+                                    expected.insert((dx, s, dz));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            assert_eq!(
+                marked, expected,
+                "the diffed dirty set must equal the changed cells' one-block reach"
+            );
+            // Every section holding a changed cell is marked: no stale-lit mesh.
+            for (si, (o, n)) in old.iter().zip(&new).enumerate() {
+                assert_eq!(
+                    (0..4096).any(|i| o.get(i) != n.get(i)),
+                    marked.contains(&(0, si as i32, 0)),
+                    "section {si}: changed cells and dirty marking disagree"
+                );
+            }
+        }
+    }
+
+    /// The walking case the walking-FPS collapse comes from: columns generate
+    /// unlit ahead of the player and first light as they arrive. The old
+    /// whole-3x3 marking scheduled 9 columns × all sections of mesh jobs per
+    /// chunk; the stored-vs-new diff schedules only the changed cells' reach.
+    /// Prints the host numbers (`--nocapture`); the win is asserted so a
+    /// regression reverts rather than ships.
+    #[test]
+    fn first_light_diff_schedules_fewer_mesh_jobs_than_the_whole_three_by_three() {
+        use std::collections::HashMap;
+        let layout = ColumnLayout::VANILLA;
+        let sections = layout.sections() as i32;
+        let tables = tables();
+        // A walking strip: stone up to a heightmap that varies along x, a
+        // glowstone on some floors, so light genuinely differs per column.
+        let top = |x: i32, z: i32| (x * 7 + z * 13).rem_euclid(9) - 2;
+        let mut strip: HashMap<(i32, i32), Chunk> = HashMap::new();
+        for x in -2..=14 {
+            for z in -1..=1 {
+                let mut c = Chunk::with_layout(x, z, layout);
+                for y in layout.min_y()..=top(x, z) {
+                    for i in 0..256 {
+                        c.set(i & 15, y, i >> 4, STONE);
+                    }
+                }
+                if (x + z).rem_euclid(3) == 0 {
+                    c.set(5, top(x, z), 5, TORCH); // emission 14 in `tables`
+                }
+                strip.insert((x, z), c);
+            }
+        }
+        let (mut old_total, mut new_total) = (0usize, 0usize);
+        for cx in 0..12 {
+            let region: [[Option<&Chunk>; 3]; 3] = std::array::from_fn(|dz| {
+                std::array::from_fn(|dx| strip.get(&(cx + dx as i32 - 1, dz as i32 - 1)))
+            });
+            let lights = light_chunk(&region, &tables, true);
+            // Stored: a freshly generated, unlit column (default light).
+            let mut chunk = strip[&(cx, 0)].clone();
+            let mut changed = LightChanges::default();
+            apply_relighting(&mut chunk, lights, &mut changed);
+            let mut marked = std::collections::HashSet::new();
+            changed.dirty_sections(|p| {
+                marked.insert(p);
+            });
+            // (The exact per-section check ran in the randomized test; here
+            // assert the win.)
+            old_total += 9 * sections as usize;
+            new_total += marked.len();
+        }
+        println!(
+            "first-light mesh jobs over a 12-chunk walk: whole-3x3 {old_total} vs diff {new_total}"
+        );
+        assert!(
+            new_total * 4 < old_total,
+            "the diff must schedule far fewer mesh jobs than the whole 3x3 ({new_total} vs {old_total})"
+        );
+    }
+
 }

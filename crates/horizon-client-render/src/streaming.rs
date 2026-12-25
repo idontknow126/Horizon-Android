@@ -6,7 +6,7 @@ use crate::fast_hash::{FxHashMap, FxHashSet};
 use crate::section_mask::SectionMask;
 use crate::{
     chunk::Chunk,
-    light::{LightChanges, LightTables, apply_lighting, apply_relighting, light_chunk},
+    light::{LightChanges, LightTables, apply_relighting, light_chunk},
     mesher::{MeshScratch, MeshTables, Mesher, Region, SectionMesh, borrow},
     world::World,
 };
@@ -1398,15 +1398,22 @@ impl Streaming {
                     if let Some(chunk) = world.chunks.get_mut(&(x, z)) {
                         let chunk = Arc::make_mut(chunk);
                         // Keep blocks edited since the snapshot; take only light.
-                        // A chunk relit (a neighbour loaded or changed) remeshes
-                        // only around the light that changed, as vanilla's light
-                        // updates dirty only their sections (#270).
+                        // A chunk lit for the first time or relit (a neighbour
+                        // loaded or changed) remeshes only around the light
+                        // that changed, as vanilla's light updates dirty only
+                        // their sections (#270).
                         let first = self.lit.insert((x, z));
                         let mut changed = LightChanges::default();
+                        // First lighting too: diff the stored against the new
+                        // packed light, exactly as a relight does. Only the
+                        // sections whose meshes sample light that changed
+                        // remesh, instead of the whole 3×3 (up to 216
+                        // re-meshes per chunk while walking). A full-array
+                        // diff cannot under-mark: every cell whose stored
+                        // value differs is in `changed`.
+                        apply_relighting(chunk, sections, &mut changed);
                         if first {
-                            apply_lighting(chunk, sections);
-                        } else {
-                            apply_relighting(chunk, sections, &mut changed);
+                            crate::chunk::share_uniform(&mut chunk.sections);
                         }
                         // Saved unlit (at the edge of what was loaded), or its light
                         // changed: saved again.
@@ -1415,13 +1422,11 @@ impl Streaming {
                         }
                         chunk.lit = true;
                         if first {
-                            for dz in -1..=1 {
-                                for dx in -1..=1 {
-                                    for sy in 0..world.layout().sections() as i32 {
-                                        world.dirty_sections.insert((x + dx, sy, z + dz));
-                                    }
-                                }
-                            }
+                            // Not a light edit the server sees (`world.light_log`
+                            // stays for block-driven relights only, as before).
+                            changed.dirty_sections(|section| {
+                                world.dirty_sections.insert(section);
+                            });
                         } else {
                             Self::mark_light_changes(world, &changed);
                         }
