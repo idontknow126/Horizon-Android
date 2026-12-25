@@ -738,6 +738,17 @@ impl Behaviours {
         data::load_with_behaviour_json(registry, resources_dir, behaviour)
     }
 
+    /// [`load_with_gameplay`] reading `block-behaviours.json` itself, only
+    /// when the snapshot misses: for callers that drop the parsed document
+    /// after the facts load instead of retaining it for this build.
+    pub fn load_with_gameplay_on_demand<G: GameplayStateSource>(
+        registry: &BlockRegistry,
+        resources_dir: &Path,
+        gameplay: &[G],
+    ) -> io::Result<Self> {
+        data::load_with_gameplay_on_demand(registry, resources_dir, gameplay)
+    }
+
     /// Keep a snapshot of the resolved tables in `dir` (a game folder's
     /// `.horizon-cache`), so later launches of the same build restore it instead
     /// of resolving the resources again. Without it, [`Self::load`] never caches.

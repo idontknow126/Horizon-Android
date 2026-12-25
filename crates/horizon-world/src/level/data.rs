@@ -658,6 +658,21 @@ pub(super) fn load_with_gameplay<G: GameplayStateSource>(
     })
 }
 
+/// [`load_with_gameplay`] reading `block-behaviours.json` itself, only when
+/// the snapshot misses. Callers that no longer retain the parsed document
+/// (the client's startup drops it after the facts load) defer the parse to
+/// here; a snapshot hit needs the document for nothing.
+pub(super) fn load_with_gameplay_on_demand<G: GameplayStateSource>(
+    registry: &BlockRegistry,
+    root: &Path,
+    gameplay_states: &[G],
+) -> io::Result<Behaviours> {
+    cached(registry, root, || {
+        let behaviour = read_json(&root.join("block-behaviours.json"))?;
+        build_with_gameplay(registry, root, &behaviour, gameplay_states)
+    })
+}
+
 /// The snapshot when it matches, else `build` and refresh the snapshot.
 fn cached(
     registry: &BlockRegistry,
@@ -1208,4 +1223,355 @@ impl GameplayStateSource for Value {
             .and_then(Value::as_str)
             .unwrap_or("")
     }
+}
+
+#[cfg(test)]
+mod deferred_parse_tests {
+    use super::*;
+    use crate::nbt::{Compound, JavaString, Limits, NamedTag, Tag, write_named};
+
+    /// Liquid levels, the dripstone directions/thicknesses and the shulker
+    /// facings the dynamic-support scan requires per state.
+    const LEVELS: [&str; 16] = [
+        "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15",
+    ];
+    const DIRECTIONS: [&str; 6] = ["down", "up", "north", "south", "west", "east"];
+    const VERTICAL: [&str; 2] = ["down", "up"];
+    const THICKNESS: [&str; 5] = ["tip_merge", "tip", "frustum", "middle", "base"];
+
+    /// The property sets the dynamic-support scan dispatches on, for the
+    /// blocks it recognizes; other blocks carry a single propertyless state.
+    fn fixture_property_sets(name: &str) -> Vec<Vec<(&'static str, &'static str)>> {
+        if name == "minecraft:pointed_dripstone" || name == "minecraft:sulfur_spike" {
+            // The state list runs properties in name order, the first
+            // property varying slowest: thickness, then vertical_direction.
+            THICKNESS
+                .iter()
+                .flat_map(|thickness| {
+                    VERTICAL.iter().map(move |direction| {
+                        vec![
+                            ("thickness", *thickness),
+                            ("vertical_direction", *direction),
+                        ]
+                    })
+                })
+                .collect()
+        } else if name.ends_with("shulker_box") {
+            DIRECTIONS
+                .iter()
+                .map(|facing| vec![("facing", *facing)])
+                .collect()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// The collision table's identity compound for one state.
+    fn state_tag_entry(name: &str, set: &[(&str, &str)]) -> Compound {
+        let mut map = Compound::new();
+        map.insert(
+            JavaString::from("id"),
+            Tag::String(JavaString::from(format!("minecraft:{name}").as_str())),
+        );
+        if !set.is_empty() {
+            map.insert(
+                JavaString::from("properties"),
+                Tag::Compound(
+                    set.iter()
+                        .map(|(key, value)| {
+                            (JavaString::from(*key), Tag::String(JavaString::from(*value)))
+                        })
+                        .collect(),
+                ),
+            );
+        }
+        map
+    }
+
+
+    /// The client startup drops the parsed `block-behaviours.json` document
+    /// after the facts load and lets the behaviours build read it on demand
+    /// (or skip it on a snapshot hit). The on-demand path must observe
+    /// exactly the data the eager document builds.
+    #[test]
+    fn deferred_parse_builds_the_same_tables_as_the_eager_document() {
+        let scratch =
+            std::env::temp_dir().join(format!("horizon-deferred-parse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        let root = scratch.join("base");
+        std::fs::create_dir_all(&root).unwrap();
+        // Every block the behaviours build resolves by identity, with the
+        // states the dynamic-support scan dispatches on (the liquids' 16
+        // levels, the fixture block's two axes, the dripstone and shulker
+        // property matrices, one plain state otherwise).
+        let mut states = String::new();
+        let mut defaults = String::new();
+        let mut blocks = String::new();
+        let mut gameplay_rows = String::new();
+        let mut state_tags: Vec<Tag> = Vec::new();
+        let mut state_index = 0u64;
+        for name in REQUIRED_BLOCKS {
+            if !defaults.is_empty() {
+                defaults.push(',');
+            }
+            defaults.push_str(&format!("\"minecraft:{name}\":{state_index}"));
+            if !blocks.is_empty() {
+                blocks.push(',');
+            }
+            blocks.push_str(&format!("{{\"name\":\"minecraft:{name}\"}}"));
+
+            let mut property_sets: Vec<Vec<(&str, &str)>> = if *name == "water" || *name == "lava" {
+                LEVELS.iter().map(|level| vec![("level", *level)]).collect()
+            } else if *name == "test" {
+                vec![vec![("axis", "x")], vec![("axis", "y")]]
+            } else {
+                fixture_property_sets(&format!("minecraft:{name}"))
+            };
+            if property_sets.is_empty() {
+                property_sets.push(Vec::new());
+            }
+            let mut rows = 0u64;
+            for set in &property_sets {
+                let properties = if set.is_empty() {
+                    String::new()
+                } else {
+                    let inner: Vec<String> = set
+                        .iter()
+                        .map(|(key, value)| format!("\"{key}\":\"{value}\""))
+                        .collect();
+                    format!(",\"properties\":{{{}}}", inner.join(","))
+                };
+                states.push_str(&format!(
+                    "[\"minecraft:{name}\",false,false,\"\",{{\"id\":\"minecraft:{name}\"{properties}}}],",
+                ));
+                gameplay_rows.push_str("{\"item\":\"minecraft:test\"},");
+                state_tags.push(Tag::Compound(state_tag_entry(name, set)));
+                rows += 1;
+            }
+            state_index += rows;
+        }
+        let state_count = state_tags.len();
+        let states = states.trim_end_matches(',');
+        let gameplay_rows = gameplay_rows.trim_end_matches(',');
+        std::fs::write(
+            root.join("facts.json"),
+            format!(r#"{{"states":[{states}],"defaults":{{{defaults}}}}}"#),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("gameplay-facts.json"),
+            format!(r#"{{"states":[{gameplay_rows}]}}"#),
+        )
+        .unwrap();
+        std::fs::write(root.join("block-tags.json"), r#"{}"#).unwrap();
+        let state_row = r#"[0,0,0,0,false,0,0,0,"HARP"]"#;
+        let state_entries = vec![state_row; state_index as usize].join(",");
+        std::fs::write(
+            root.join("block-behaviours.json"),
+            format!(
+                r#"{{"states":[{state_entries}],"blocks":[{blocks}],"items":{{}},"fluids":["minecraft:empty","minecraft:flowing_water","minecraft:water","minecraft:flowing_lava","minecraft:lava"]}}"#,
+            ),
+        )
+        .unwrap();
+        let collision = NamedTag {
+            name: JavaString::default(),
+            tag: Tag::Compound(
+                [
+                    (JavaString::from("DataVersion"), Tag::Int(crate::DATA_VERSION)),
+                    (JavaString::from("states"), Tag::List(state_tags)),
+                    (
+                        JavaString::from("cached_shapes"),
+                        Tag::IntArray(vec![-1; state_count]),
+                    ),
+                    (JavaString::from("shapes"), Tag::List(Vec::new())),
+                ]
+                .into_iter()
+                .collect(),
+            ),
+        };
+        std::fs::write(
+            root.join("cached-collision.nbt"),
+            write_named(&collision, Limits::default()).unwrap(),
+        )
+        .unwrap();
+        // The fluid tag folder the build scans (no tags needed).
+        std::fs::create_dir_all(root.join("data/minecraft/tags/fluid")).unwrap();
+
+        let registry = load_registry(&root).unwrap();
+        let gameplay = read_json(&root.join("gameplay-facts.json")).unwrap();
+        let gameplay_states = gameplay["states"].as_array().unwrap();
+        // The eager path: the document parsed by the caller.
+        let doc: Value = read_json(&root.join("block-behaviours.json")).unwrap();
+        let eager = load_with_gameplay(&registry, &root, &doc, gameplay_states).unwrap();
+        // The deferred path: the document is re-read and parsed only here.
+        let deferred =
+            load_with_gameplay_on_demand(&registry, &root, gameplay_states).unwrap();
+        // The independent source loader, which reads the document itself.
+        let independent = Behaviours::load(&registry, &root).unwrap();
+
+        for id in 0..registry.len() {
+            let state = BlockStateId(id as u32);
+            let (e, d, i) = (
+                eager.facts(state),
+                deferred.facts(state),
+                independent.facts(state),
+            );
+            assert_eq!(e.flags, d.flags);
+            assert_eq!(e.emission, d.emission);
+            assert_eq!(e.dampening, d.dampening);
+            assert_eq!(e.hardness, d.hardness);
+            assert_eq!(e.push, d.push);
+            assert_eq!(e.instrument, d.instrument);
+            assert_eq!(e.shape, d.shape);
+            assert_eq!(e.fluid, i.fluid);
+            assert_eq!(d.sturdy, i.sturdy);
+            assert_eq!(d.weak, i.weak);
+            assert_eq!(d.strong, i.strong);
+            let (e_sound, d_sound, i_sound) = (
+                &eager.data(state).sounds,
+                &deferred.data(state).sounds,
+                &independent.data(state).sounds,
+            );
+            assert_eq!(e_sound.volume, d_sound.volume);
+            assert_eq!(e_sound.pitch, d_sound.pitch);
+            assert_eq!(e_sound.place, d_sound.place);
+            assert_eq!(e_sound.break_, d_sound.break_);
+            assert_eq!(e_sound.fall, d_sound.fall);
+            assert_eq!(i_sound.volume, d_sound.volume);
+            assert_eq!(i_sound.pitch, d_sound.pitch);
+        }
+        std::fs::remove_dir_all(&scratch).unwrap();
+    }
+
+    /// Blocks the behaviours build resolves by identity (`Named`), in the
+    /// registry order the macro fixes, plus the fixture's own "test" block.
+    const REQUIRED_BLOCKS: &[&str] = &[
+        "air",
+        "cave_air",
+        "void_air",
+        "water",
+        "lava",
+        "stone",
+        "cobblestone",
+        "obsidian",
+        "basalt",
+        "soul_soil",
+        "blue_ice",
+        "ice",
+        "frosted_ice",
+        "snow",
+        "snow_block",
+        "powder_snow",
+        "dirt",
+        "grass_block",
+        "mycelium",
+        "podzol",
+        "farmland",
+        "dirt_path",
+        "mud",
+        "clay",
+        "sponge",
+        "wet_sponge",
+        "fire",
+        "soul_fire",
+        "redstone_wire",
+        "comparator",
+        "repeater",
+        "redstone_torch",
+        "redstone_wall_torch",
+        "redstone_block",
+        "redstone_lamp",
+        "observer",
+        "piston",
+        "sticky_piston",
+        "piston_head",
+        "moving_piston",
+        "tnt",
+        "magma_block",
+        "soul_sand",
+        "bubble_column",
+        "kelp",
+        "kelp_plant",
+        "seagrass",
+        "tall_seagrass",
+        "cactus",
+        "cactus_flower",
+        "sugar_cane",
+        "bamboo",
+        "bamboo_sapling",
+        "scaffolding",
+        "melon",
+        "pumpkin",
+        "carved_pumpkin",
+        "jack_o_lantern",
+        "barrier",
+        "cake",
+        "flower_pot",
+        "cauldron",
+        "water_cauldron",
+        "lava_cauldron",
+        "powder_snow_cauldron",
+        "dragon_egg",
+        "tripwire",
+        "tripwire_hook",
+        "slime_block",
+        "honey_block",
+        "hopper",
+        "note_block",
+        "chorus_plant",
+        "chorus_flower",
+        "end_stone",
+        "vine",
+        "lily_pad",
+        "small_dripleaf",
+        "big_dripleaf",
+        "big_dripleaf_stem",
+        "pointed_dripstone",
+        "ladder",
+        "sweet_berry_bush",
+        "torchflower",
+        "pitcher_plant",
+        "pitcher_crop",
+        "moss_block",
+        "short_grass",
+        "tall_grass",
+        "fern",
+        "large_fern",
+        "dead_bush",
+        "netherrack",
+        "soul_campfire",
+        "campfire",
+        "light",
+        "sculk_sensor",
+        "calibrated_sculk_sensor",
+        "sculk_shrieker",
+        "sculk_catalyst",
+        "sculk",
+        "sculk_vein",
+        "lectern",
+        "target",
+        "daylight_detector",
+        "lever",
+        "beehive",
+        "bee_nest",
+        "composter",
+        "respawn_anchor",
+        "end_portal_frame",
+        "crafter",
+        "copper_bulb",
+        "glow_lichen",
+        "hanging_roots",
+        "mangrove_roots",
+        "nether_portal",
+        "chain_command_block",
+        "frogspawn",
+        "turtle_egg",
+        "sniffer_egg",
+        "sea_pickle",
+        "coarse_dirt",
+        "rooted_dirt",
+        "crimson_nylium",
+        "warped_nylium",
+        "test",
+    ];
 }
