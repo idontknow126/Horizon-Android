@@ -8,6 +8,7 @@
 //! in index order, and the value that did not fit is added last. Palettes
 //! never shrink while resident; `pack` writes the canonical saved form.
 
+use crate::fast_hash::FxHashMap;
 use crate::storage::{locate, mask};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -230,6 +231,11 @@ pub struct PalettedContainer {
     bits: u8,
     palette: Palette,
     words: Vec<u64>,
+    /// `value -> id` over the list palette, an accelerator for `id_for`.
+    /// It is `None` (and rebuilt on the next append) after any path that
+    /// replaced the palette, so it never disagrees with a scan; it is never
+    /// part of equality, the wire form or the saved pack.
+    lookup: Option<FxHashMap<u32, u32>>,
 }
 impl PalettedContainer {
     /// `new PalettedContainer(initialValue, strategy)`.
@@ -239,6 +245,7 @@ impl PalettedContainer {
             bits: 0,
             palette: Palette::Single(value),
             words: Vec::new(),
+            lookup: None,
         }
     }
     pub fn strategy(&self) -> Strategy {
@@ -338,16 +345,38 @@ impl PalettedContainer {
         }
     }
     /// `Palette.idFor`, growing the container when the palette is full.
+    ///
+    /// An append-only `value -> id` map over the list palette (invalidated on
+    /// `resize`) replaces the linear scan: block palettes hold hundreds of
+    /// entries, and every `set` of a value already present pays the lookup.
+    /// A list palette's ids are its insertion order, which the map preserves
+    /// by construction — the scan it replaces finds the same id.
     fn id_for(&mut self, value: u32) -> usize {
         match &mut self.palette {
             Palette::Single(v) if *v == value => 0,
             Palette::Single(_) => self.resize(1, value),
             Palette::List(list) => {
-                if let Some(id) = list.iter().position(|&v| v == value) {
-                    id
+                // The map covers the whole list: rebuilt from it after a
+                // resize (a scan never duplicates an entry, and neither may
+                // this), extended on each append.
+                if let Some(&id) = self
+                    .lookup
+                    .get_or_insert_with(|| {
+                        list.iter()
+                            .enumerate()
+                            .map(|(i, &v)| (v, i as u32))
+                            .collect()
+                    })
+                    .get(&value)
+                {
+                    id as usize
                 } else if list.len() < 1 << self.bits {
                     list.push(value);
-                    list.len() - 1
+                    let id = list.len() - 1;
+                    self.lookup
+                        .get_or_insert_with(Default::default)
+                        .insert(value, id as u32);
+                    id
                 } else {
                     self.resize(self.bits + 1, value)
                 }
@@ -409,6 +438,7 @@ impl PalettedContainer {
         self.palette = palette;
         self.bits = storage_bits;
         self.words = words;
+        self.lookup = None;
         id as usize
     }
     /// All values in index order.
@@ -476,6 +506,7 @@ impl PalettedContainer {
                 bits,
                 words: pack_words(bits, ids.len(), ids.iter().copied()),
                 palette: Palette::List(palette),
+                lookup: None,
             },
             Config::Global => {
                 let bits = strategy.global_bits;
@@ -484,6 +515,7 @@ impl PalettedContainer {
                     bits,
                     words: pack_words(bits, ids.len(), ids.iter().map(|&id| palette[id as usize])),
                     palette: Palette::Global,
+                    lookup: None,
                 }
             }
         }
@@ -522,6 +554,7 @@ impl PalettedContainer {
                     bits,
                     palette: Palette::List(palette),
                     words,
+                    lookup: None,
                 };
                 container.check_indices()?;
                 Ok(container)
@@ -531,6 +564,7 @@ impl PalettedContainer {
                 bits: storage_bits,
                 palette: Palette::Global,
                 words,
+                lookup: None,
             }),
         }
     }
@@ -623,6 +657,7 @@ impl PalettedContainer {
                 bits,
                 words: data.to_vec(),
                 palette: Palette::List(palette),
+                lookup: None,
             };
             container.check_indices()?;
             return Ok(container);
@@ -690,11 +725,19 @@ impl PalettedContainer {
         }
         (0..entries).any(|i| matching[self.raw(i)])
     }
-    /// Heap bytes held by the palette and the storage.
+    /// Heap bytes held by the palette, its accelerator and the storage.
     pub fn heap_bytes(&self) -> usize {
         self.words.capacity() * 8
             + match &self.palette {
-                Palette::List(list) => list.capacity() * 4,
+                Palette::List(list) => {
+                    list.capacity() * 4
+                        + self.lookup.as_ref().map_or(0, |m| {
+                            // Hashbrown: one (key, value, control byte) slot
+                            // per bucket, at most 7/8 of them usable.
+                            let buckets = (m.capacity() * 8 / 7).max(1).next_power_of_two();
+                            buckets * (size_of::<(u32, u32)>() + 1)
+                        })
+                }
                 _ => 0,
             }
     }
@@ -807,6 +850,53 @@ mod tests {
             }
         }
     }
+
+    /// The `id_for` accelerator must be indistinguishable from the linear
+    /// scan it replaced: same ids for hits, same append order, same growth
+    /// points, and never stale after a resize or a fresh load.
+    #[test]
+    fn id_for_accelerator_matches_a_scan() {
+        let entries = BLOCKS.entries();
+        let mut state = 0x1234_5678_9ABC_DEF1u64;
+        let mut c = PalettedContainer::new(BLOCKS, 100);
+        let mut plain = vec![100u32; entries];
+        for round in 0..30_000 {
+            let r = rng(&mut state);
+            let i = (r % entries as u64) as usize;
+            // A few hot values, many cold ones: hits and appends both.
+            let v = match r % 10 {
+                0..=5 => 100 + (r % 4) as u32,
+                _ => 200 + (((r >> 16) % 400) as u32),
+            };
+            assert_eq!(c.set(i, v), plain[i], "round {round}");
+            plain[i] = v;
+            if round % 5_000 == 0 {
+                // The map is rebuilt or kept, never wrong.
+                let (bits, palette, words) = c.to_wire();
+                let wire =
+                    PalettedContainer::from_wire(BLOCKS, bits, palette, words.to_vec()).unwrap();
+                assert_eq!(wire, c, "round {round}");
+            }
+        }
+        let mut out = vec![0u32; entries];
+        c.unpack(&mut out);
+        assert_eq!(out, plain);
+        let clone = c.clone();
+        let mut clone_out = vec![0u32; entries];
+        clone.unpack(&mut clone_out);
+        assert_eq!(clone_out, plain);
+        // A container built from the wire or a pack starts without a map and
+        // grows one on the next append, with identical results.
+        let packed = c.pack();
+        let loaded =
+            PalettedContainer::from_packed(BLOCKS, packed.palette.clone(), packed.data.as_deref())
+                .unwrap();
+        let mut set = loaded.clone();
+        let i = (rng(&mut state) % entries as u64) as usize;
+        set.set(i, plain[i]);
+        assert_eq!(set, c);
+    }
+
     #[test]
     fn has_matches_a_scan_at_every_width() {
         let mut state = 0x9E37_79B9_7F4A_7C15u64;
@@ -938,6 +1028,7 @@ mod tests {
                     bits,
                     palette: Palette::List(palette),
                     words: data.to_vec(),
+                    lookup: None,
                 },
                 _ => PalettedContainer::build(strategy, palette, &ids),
             })
