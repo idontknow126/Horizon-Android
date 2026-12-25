@@ -1658,7 +1658,7 @@ mod tests {
         )
         .unwrap();
         let collision = crate::collisions::load(&root, registry).unwrap();
-        let lid_openers = std::collections::HashMap::new();
+        let lid_openers = crate::fast_hash::FxHashMap::default();
         for (ground, bounces) in [("minecraft:slime_block", true), ("minecraft:stone", false)] {
             let air = registry.default_state("minecraft:air").unwrap();
             let mut world = crate::world::World::new(air, 0);
