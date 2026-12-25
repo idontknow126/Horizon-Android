@@ -1084,6 +1084,46 @@ mod tests {
         }
     }
 
+    /// `set` over a lived-in section's edit mix: hits on an established,
+    /// skewed palette (a few common blocks, many rare ones) plus the lookup
+    /// every edit pays. The linear-scan → map `id_for` A/B in the D6 PR ran
+    /// this unchanged on both sides.
+    #[test]
+    #[ignore = "microbenchmark; run with --ignored --nocapture"]
+    fn benchmark_set() {
+        use std::{hint::black_box, time::Instant};
+        let values: Vec<u32> = (0..40).map(|i| 100 + i as u32 * 37).collect();
+        let mut state = 0x1234_5678_9ABC_DEF1u64;
+        let mut pick = |state: &mut u64| -> u32 {
+            let r = rng(state);
+            let idx = if r % 100 < 60 {
+                (r % 4) as usize
+            } else {
+                4 + ((r >> 8) % 36) as usize
+            };
+            values[idx]
+        };
+        let mut c = PalettedContainer::new(BLOCKS, 0);
+        for i in 0..4096 {
+            c.set(i, pick(&mut state));
+        }
+        let mut times = Vec::new();
+        for _ in 0..25 {
+            let started = Instant::now();
+            for _ in 0..2000 {
+                let i = (rng(&mut state) % 4096) as usize;
+                black_box(c.set(i, black_box(pick(&mut state))));
+            }
+            times.push(started.elapsed().as_secs_f64() * 1e9 / 2000.0);
+        }
+        times.sort_by(f64::total_cmp);
+        println!(
+            "set (40-value palette): median {:.1} ns/op, best {:.1} ns/op",
+            times[times.len() / 2],
+            times[0]
+        );
+    }
+
     /// The pre-optimization `palette_ids` (scan, then a SipHash map), kept to
     /// compare against.
     fn baseline_palette_ids(values: &[u32]) -> (Vec<u32>, Vec<u32>) {
