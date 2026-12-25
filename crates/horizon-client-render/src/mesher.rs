@@ -870,6 +870,9 @@ pub(crate) struct MeshScratch {
     padded: Padded,
     own: Option<Box<[u32; 4096]>>,
     visibility: Vec<usize>,
+    /// Model indices for the block being meshed, reused across sections
+    /// (`catalog::models_at` clears it before each block).
+    models: Vec<u32>,
 }
 #[cfg(test)]
 mod reuse_tests;
@@ -1122,7 +1125,6 @@ impl Mesher<'_> {
         );
         let info = &self.tables.info;
         let catalog = &self.render.model_catalog;
-        let mut models = Vec::new();
         for y in 0..16 {
             for z in 0..16 {
                 for x in 0..16 {
@@ -1170,17 +1172,19 @@ impl Mesher<'_> {
                     }
                     let world = BlockPos::new(center.x * 16 + x, base_y + y, center.z * 16 + z);
                     if catalog
-                        .models_at(BlockStateId(id), world, &mut models)
+                        .models_at(BlockStateId(id), world, &mut scratch.models)
                         .is_err()
                     {
                         continue;
                     }
                     // ModelBlockRenderer: the first part decides smooth lighting
                     // for all; light-emitting blocks are always lit flat.
-                    let Some(first) = models.first() else {
+                    let Some(first) = scratch.models.first() else {
                         continue;
                     };
-                    let ao = self.smooth_lighting && state.emission == 0 && first.ambient_occlusion;
+                    let ao = self.smooth_lighting
+                        && state.emission == 0
+                        && catalog.model(*first).ambient_occlusion;
                     let origin = match offset(state, world.x, world.z) {
                         Some(o) => [
                             x as f32 + o[0] as f32,
@@ -1224,8 +1228,8 @@ impl Mesher<'_> {
                             .should_render_face(BlockStateId(id), BlockStateId(neighbor), d, true)
                             .unwrap_or(true);
                     }
-                    for model in &models {
-                        for face in &model.faces {
+                    for &model_index in &scratch.models {
+                        for face in &catalog.model(model_index).faces {
                             if face.quad.cull.is_some_and(|d| !visible[d as usize]) {
                                 continue;
                             }
