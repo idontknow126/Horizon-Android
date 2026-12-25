@@ -2141,6 +2141,10 @@ struct TickScratch {
 struct ItemScratch {
     removed: Vec<bool>,
     cells: horizon_client::entities::ItemCells,
+    /// The survivor buffer that swaps roles with `dropped` every tick (the
+    /// same idiom the creature loop's `mobs`/`died` uses), so neither is ever
+    /// reallocated.
+    kept: Vec<ItemEntity>,
 }
 
 /// The block tick's scratch (`tick_blocks`).
