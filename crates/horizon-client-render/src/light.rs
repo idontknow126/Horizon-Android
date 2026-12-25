@@ -847,6 +847,21 @@ impl<'w> Region<'w> {
             None => slot.section.light(i),
         })
     }
+    /// The one packed light of the section `s`, when it has a single one;
+    /// None for mixed sections or sections outside loaded, lit chunks.
+    /// Pending relight writes make the section mixed by definition.
+    fn uniform_light(&mut self, x: i32, s: usize, z: i32, sky: bool) -> Option<u8> {
+        let slot = self.slot(x, self.layout.section_y(s), z)?;
+        let slot = &self.slots[slot];
+        if slot.light.is_some() {
+            return None;
+        }
+        let v = match &slot.section.light {
+            Light::Uniform(v) => *v,
+            _ => return None,
+        };
+        Some(if sky { v >> 4 } else { v & 15 })
+    }
     /// State and packed light of a cell, with a single section lookup.
     fn cell(&mut self, x: i32, y: i32, z: i32) -> Option<(u32, u8)> {
         let slot = self.slot(x, y, z)?;
@@ -1030,6 +1045,81 @@ fn lowest_sky_source(world: &mut Region, tables: &LightTables, x: i32, z: i32) -
     }
     min_y
 }
+/// The sky reseed seeds for the edited columns: cells whose source status
+/// changed (non-15 at or above the new lowest source, and old 15s below it),
+/// plus the per-column lowest source for `lt_sources`. Walked section by
+/// section: a section whose packed light is one value (the open sky above the
+/// surface) answers for all 16 of its cells at once, so only mixed sections
+/// are read cell by cell. The seeded positions and their order match a full
+/// per-cell scan.
+fn reseed_seeds(
+    world: &mut Region,
+    tables: &LightTables,
+    positions: &[Pos],
+    seeds: &mut Vec<Pos>,
+    columns: &mut FxHashMap<(i32, i32), i32>,
+) {
+    let layout = world.layout;
+    let (min_y, max_y) = (layout.min_y(), layout.max_y());
+    for &(x, _, z) in positions {
+        if columns.contains_key(&(x, z)) {
+            continue;
+        }
+        let source = lowest_sky_source(world, tables, x, z);
+        columns.insert((x, z), source);
+        let mut y = source;
+        while y < max_y {
+            let s = ((y - min_y) >> 4) as usize;
+            let top = layout.section_y(s + 1).min(max_y);
+            match world.uniform_light(x, s, z, true) {
+                Some(15) => {}
+                Some(_) => seeds.extend((y..top).map(|yy| (x, yy, z))),
+                None => {
+                    for yy in y..top {
+                        if level(world, true, (x, yy, z)).is_some_and(|l| l != 15) {
+                            seeds.push((x, yy, z));
+                        }
+                    }
+                }
+            }
+            y = top;
+        }
+        let mut y = source - 1;
+        while y >= min_y && level(world, true, (x, y, z)) == Some(15) {
+            seeds.push((x, y, z));
+            y -= 1;
+        }
+    }
+}
+/// The relight sky path with the pre-optimization full per-cell reseed scan,
+/// the reference `reseed_seeds` must match bit for bit.
+#[cfg(test)]
+fn reseed_seeds_full_scan(
+    world: &mut Region,
+    tables: &LightTables,
+    positions: &[Pos],
+    seeds: &mut Vec<Pos>,
+    columns: &mut FxHashMap<(i32, i32), i32>,
+) {
+    let (min_y, max_y) = (world.layout.min_y(), world.layout.max_y());
+    for &(x, _, z) in positions {
+        if columns.contains_key(&(x, z)) {
+            continue;
+        }
+        let source = lowest_sky_source(world, tables, x, z);
+        columns.insert((x, z), source);
+        for y in source..max_y {
+            if level(world, true, (x, y, z)).is_some_and(|l| l != 15) {
+                seeds.push((x, y, z));
+            }
+        }
+        let mut y = source - 1;
+        while y >= min_y && level(world, true, (x, y, z)) == Some(15) {
+            seeds.push((x, y, z));
+            y -= 1;
+        }
+    }
+}
 /// Vanilla's `checkBlock` + `runLightUpdates` for changed positions on
 /// resident, lit chunks: clear the light that may have come through or from
 /// the old states (decrease pass), then re-seed sources and propagate back in
@@ -1137,30 +1227,17 @@ fn relight_region_with_scratch(
         relight_layer(world, tables, false, positions, force, changed, scratch)
     });
     if sky_light {
-        let (min_y, max_y) = (world.layout.min_y(), world.layout.max_y());
         scratch.seeds.clear();
         scratch.seeds.extend_from_slice(positions);
         scratch.columns.clear();
         crate::spans::time("lt_columns", || {
-            for &(x, _, z) in positions {
-                if scratch.columns.contains_key(&(x, z)) {
-                    continue;
-                }
-                let source = lowest_sky_source(world, tables, x, z);
-                scratch.columns.insert((x, z), source);
-                // Cells whose source status changed: non-15 at or above the new
-                // lowest source, and old 15s (sources) below it.
-                for y in source..max_y {
-                    if level(world, true, (x, y, z)).is_some_and(|l| l != 15) {
-                        scratch.seeds.push((x, y, z));
-                    }
-                }
-                let mut y = source - 1;
-                while y >= min_y && level(world, true, (x, y, z)) == Some(15) {
-                    scratch.seeds.push((x, y, z));
-                    y -= 1;
-                }
-            }
+            reseed_seeds(
+                world,
+                tables,
+                positions,
+                &mut scratch.seeds,
+                &mut scratch.columns,
+            );
         });
         let seeds = std::mem::take(&mut scratch.seeds);
         crate::spans::time("lt_sky", || {
@@ -2066,6 +2143,179 @@ mod tests {
             start.elapsed(),
             changed.sections().count()
         );
+    }
+
+    /// `lt_columns` frame-thread cost: the per-column sky reseed scan after
+    /// the block pass. Prints the span totals so a change to the scan shows
+    /// up against the untouched `lt_block`/`lt_sky`/`lt_sources` spans.
+    /// `cargo test -p horizon-client-render lt_columns_bench -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn lt_columns_bench() {
+        let mut w: FxHashMap<_, _> = world(|_| {}).into_iter().collect();
+        let t = tables();
+        let mut rng = 0x2545_f491_u32;
+        let mut next = |n: i32| {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            (rng % n as u32) as i32
+        };
+        crate::spans::enable(true);
+        let start = std::time::Instant::now();
+        let mut changed = LightChanges::default();
+        for round in 0..400 {
+            let state = [TORCH, SLAB, AIR][round % 3];
+            // Surface edits included: digging into the stone unseats the
+            // lowest sky source, the case where the scan does real work.
+            let positions: Vec<Pos> = (0..32)
+                .map(|_| (next(32) - 8, next(15) - 2, next(32) - 8))
+                .collect();
+            for &(x, y, z) in &positions {
+                Arc::make_mut(w.get_mut(&(x >> 4, z >> 4)).unwrap()).set(x & 15, y, z & 15, state);
+            }
+            relight(&mut w, &t, true, &positions, false, &mut changed);
+        }
+        let elapsed = start.elapsed();
+        crate::spans::enable(false);
+        println!(
+            "lt_columns_bench: total {elapsed:?}, {} sections changed",
+            changed.sections().count()
+        );
+        for span in crate::spans::take() {
+            println!(
+                "  span {}: wall {:.3} ms, thread cpu {:.3} ms",
+                span.name, span.ms, span.cpu_ms
+            );
+        }
+    }
+
+    /// The narrowed reseed scan must seed exactly what the old full per-cell
+    /// scan seeded, over randomized edit sequences including `force` replays:
+    /// per round, both seed computations run on the same world state and must
+    /// agree position for position, then the real relight and a reference
+    /// relight driven by the old scan must leave every light byte equal.
+    #[test]
+    fn narrowed_reseed_matches_full_scan() {
+        let t = tables();
+        // Surface variation so the sections around the source are mixed, not
+        // uniformly lit.
+        let base = world(|c| {
+            for x in 4..12 {
+                for z in 4..12 {
+                    if (x + z) % 3 != 0 {
+                        c.set(x, 6, z, SLAB);
+                    }
+                }
+            }
+            c.set(8, 7, 8, TORCH);
+            c.set(2, 0, 2, STONE);
+            c.set(13, 1, 5, SLAB);
+        });
+        let mut a = base.clone();
+        let mut b = base.clone();
+        let mut rng = 0x2545_f491_u32;
+        let mut next = move |n: i32| {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            (rng % n as u32) as i32
+        };
+        for round in 0..60 {
+            let state = [TORCH, SLAB, AIR, STONE][round % 4];
+            // Every 7th round replays with `force`, the stale-light path.
+            let force = round % 7 == 3;
+            let positions: Vec<Pos> = (0..24)
+                .map(|_| (next(32) - 8, next(72) - 8, next(32) - 8))
+                .collect();
+            for w in [&mut a, &mut b] {
+                for &(x, y, z) in &positions {
+                    Arc::make_mut(w.get_mut(&(x >> 4, z >> 4)).unwrap()).set(
+                        x & 15,
+                        y,
+                        z & 15,
+                        state,
+                    );
+                }
+            }
+            {
+                let mut r1 = Region::new(&mut a);
+                let mut s1 = Vec::new();
+                let mut c1 = FxHashMap::default();
+                reseed_seeds(&mut r1, &t, &positions, &mut s1, &mut c1);
+                let mut r2 = Region::new(&mut b);
+                let mut s2 = Vec::new();
+                let mut c2 = FxHashMap::default();
+                reseed_seeds_full_scan(&mut r2, &t, &positions, &mut s2, &mut c2);
+                assert_eq!(s1, s2, "round {round}: seed sets differ");
+                assert_eq!(c1, c2, "round {round}: lowest sources differ");
+            }
+            let mut changed_a = LightChanges::default();
+            let mut changed_b = LightChanges::default();
+            relight(&mut a, &t, true, &positions, force, &mut changed_a);
+            relight_reference(&mut b, &t, &positions, force, &mut changed_b);
+            assert_eq!(changed_a, changed_b, "round {round}: changed sets differ");
+        }
+        for (k, ca) in &a {
+            let cb = &b[k];
+            assert_eq!(ca.sections.len(), cb.sections.len(), "chunk {k:?}");
+            for (si, (sa, sb)) in ca.sections.iter().zip(&cb.sections).enumerate() {
+                for i in 0..4096 {
+                    assert_eq!(
+                        sa.light(i),
+                        sb.light(i),
+                        "chunk {k:?} section {si} index {i} (lx={}, ly={}, lz={})",
+                        i & 15,
+                        i >> 8,
+                        (i >> 4) & 15
+                    );
+                }
+            }
+        }
+    }
+    /// The relight sky path with the old full per-cell reseed scan, the
+    /// reference `narrowed_reseed_matches_full_scan` compares against.
+    fn relight_reference(
+        world: &mut HashMap<(i32, i32), Arc<Chunk>>,
+        tables: &LightTables,
+        positions: &[Pos],
+        force: bool,
+        changed: &mut LightChanges,
+    ) {
+        let mut region = Region::new(world);
+        changed.keyed(region.layout);
+        let mut scratch = RelightScratch::default();
+        relight_layer(
+            &mut region,
+            tables,
+            false,
+            positions,
+            force,
+            changed,
+            &mut scratch,
+        );
+        scratch.seeds.clear();
+        scratch.seeds.extend_from_slice(positions);
+        scratch.columns.clear();
+        reseed_seeds_full_scan(
+            &mut region,
+            tables,
+            positions,
+            &mut scratch.seeds,
+            &mut scratch.columns,
+        );
+        let seeds = std::mem::take(&mut scratch.seeds);
+        relight_layer(
+            &mut region,
+            tables,
+            true,
+            &seeds,
+            force,
+            changed,
+            &mut scratch,
+        );
+        scratch.seeds = seeds;
+        region.finish();
     }
 
     #[test]
