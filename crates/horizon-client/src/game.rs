@@ -4561,7 +4561,7 @@ impl Game<'_> {
                 // read the same masks they would have built themselves.
                 if !debug {
                     level.random_tick_sections.prefetch(
-                        ticking,
+                        &ticking,
                         &|key| level.world.chunks.get(key),
                         &|id| b.random_tick_candidate(BlockStateId(id)),
                     );
