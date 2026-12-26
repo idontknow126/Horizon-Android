@@ -7,6 +7,11 @@ use horizon_core::geometry::{Aabb, Axis};
 /// Width of a grid column, in blocks.
 const CELL: f64 = 4.0;
 
+/// Idle per-cell lists kept by [`SeenGrid::rebuild`] for the next refill:
+/// enough for a dense herd, capped so a pathological snapshot cannot grow
+/// the pool without bound.
+const SPARE_CAP: usize = 512;
+
 /// Snapshot indices by the column holding each box's minimum corner.
 #[derive(Default)]
 pub struct SeenGrid {
@@ -15,6 +20,10 @@ pub struct SeenGrid {
     /// The widest box (along x or z) the grid has held: no box reaches
     /// further than this past its minimum corner.
     reach: f64,
+    /// Idle per-cell lists from earlier [`SeenGrid::rebuild`]s, reused so a
+    /// steady tick allocates nothing. Bounded by the largest cell count the
+    /// grid has held.
+    spare: Vec<Vec<u32>>,
 }
 
 fn column(x: f64, z: f64) -> (i32, i32) {
@@ -31,13 +40,37 @@ impl SeenGrid {
     /// The boxes of the snapshot's entries, in order.
     pub fn new(boxes: impl Iterator<Item = Aabb>) -> Self {
         let mut grid = Self::default();
+        grid.rebuild(boxes);
+        grid
+    }
+    /// Refill an existing grid from a fresh snapshot, keeping every heap
+    /// buffer: the map's table, `cell_of`, and the per-cell lists. The map
+    /// is drained wholesale into the spare pool and refilled from it, so
+    /// `cells.len()` again ends at exactly the non-empty columns of the new
+    /// snapshot — the density predicate below sees the same inputs as a
+    /// fresh [`SeenGrid::new`].
+    pub fn rebuild(&mut self, boxes: impl Iterator<Item = Aabb>) {
+        for (_, list) in self.cells.drain() {
+            if self.spare.len() < SPARE_CAP {
+                self.spare.push(list);
+            }
+        }
+        self.cell_of.clear();
+        self.reach = 0.0;
         for (i, b) in boxes.enumerate() {
             let at = corner(b);
-            grid.reach = grid.reach.max(width(b));
-            grid.cells.entry(at).or_default().push(i as u32);
-            grid.cell_of.push(at);
+            self.reach = self.reach.max(width(b));
+            let list = match self.cells.entry(at) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let mut list = self.spare.pop().unwrap_or_default();
+                    list.clear();
+                    e.insert(list)
+                }
+            };
+            list.push(i as u32);
+            self.cell_of.push(at);
         }
-        grid
     }
     /// Entry `i`'s box is now `b` (the mob moved or resized).
     pub fn update(&mut self, i: usize, b: Aabb) {
@@ -254,5 +287,51 @@ mod tests {
             Vec3::new(f64::INFINITY, 1.0, 1.0),
         );
         assert!(!grid.candidates(huge, &mut out));
+    }
+
+    #[test]
+    fn rebuild_matches_new_on_randomized_box_sequences() {
+        // A small LCG keeps the test free of dependencies.
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |range: f64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 11) as f64 / (1u64 << 53) as f64 * range
+        };
+        for _ in 0..200 {
+            // Populations shrink and grow across rebuilds, so a stale
+            // `reach` or a leftover cell would show up as a wrong answer.
+            let len = (next(120.0) as usize) + 1;
+            let boxes: Vec<Aabb> = (0..len)
+                .map(|_| {
+                    boxed(
+                        next(96.0) - 48.0,
+                        next(8.0),
+                        next(96.0) - 48.0,
+                        0.3 + next(3.6),
+                    )
+                })
+                .collect();
+            let fresh = SeenGrid::new(boxes.iter().copied());
+            let mut reused = SeenGrid::default();
+            reused.rebuild(boxes.iter().copied());
+            for _ in 0..20 {
+                let area = boxed(next(100.0) - 50.0, next(8.0), next(100.0) - 50.0, next(4.0));
+                assert_eq!(
+                    fresh
+                        .candidates_small(area)
+                        .map(|near| near.collect::<Vec<_>>()),
+                    reused
+                        .candidates_small(area)
+                        .map(|near| near.collect::<Vec<_>>())
+                );
+                let mut a = Vec::new();
+                let mut b = Vec::new();
+                assert_eq!(
+                    fresh.candidates(area, &mut a),
+                    reused.candidates(area, &mut b)
+                );
+                assert_eq!(a, b);
+            }
+        }
     }
 }
