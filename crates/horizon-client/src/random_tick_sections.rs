@@ -58,6 +58,10 @@ struct Cached {
     /// and dropped when the section is read again.
     masks: Vec<Option<Arc<RandomTickMask>>>,
 }
+/// Fewest missing masks `prefetch` needs before a helper thread pays for
+/// itself, as `save.rs`'s `CHUNKS_PER_HELPER` gates its record batches.
+const MASKS_PER_HELPER: usize = 4;
+
 /// Vanilla keeps a count of randomly ticking blocks and fluids per section,
 /// updated by every `setBlockState`, and ticks the sections where it is above
 /// zero. Here a section's answer is read from its blocks after any edit:
@@ -115,6 +119,93 @@ impl RandomTickSections {
                 Arc::new(RandomTickMask::of(&blocks, &mut candidate))
             });
             out.push((y, mask.clone()));
+        }
+    }
+    /// Build every job chunk's missing masks ahead of its [`Self::masked`]
+    /// reads, off the tick thread, the save-path `share_out` shape (an atomic
+    /// index shared with up to half the hardware threads as scoped helpers).
+    /// A teleport burst otherwise builds dozens of masks serially inside one
+    /// tick's `random_ticks` span; below the batch gate (`MASKS_PER_HELPER`,
+    /// as `save.rs` gates its own helpers) this does nothing, so a steady
+    /// tick keeps building its masks lazily inside `masked`. Each helper
+    /// builds from the chunk the caller's map still holds (the caller does
+    /// not mutate it until this returns), and a mask only lands in the same
+    /// `Cached` slot `masked` would fill, keyed by the same identity checks:
+    /// an edit between here and consumption makes `masked`'s refresh rebuild
+    /// it, exactly as if the lazy path had built the stale one.
+    pub fn prefetch<'s>(
+        &mut self,
+        keys: &[(i32, i32)],
+        chunk: &(impl Fn(&(i32, i32)) -> Option<&'s Arc<Chunk>> + Sync),
+        candidate: &(impl Fn(u32) -> bool + Sync),
+    ) {
+        // One walk: refresh each entry (a warm one costs a pointer compare)
+        // and collect the sections whose masks are missing. Empty in steady
+        // state, so the list itself never allocates there.
+        let mut builds: Vec<((i32, i32), usize)> = Vec::new();
+        let mut random = |id| candidate(id);
+        for key in keys {
+            let Some(c) = chunk(key) else { continue };
+            let cached = Self::refresh(&mut self.chunks, *key, c, &mut random);
+            let sections = cached.sections;
+            for y in sections {
+                let index = ((y - sections.base) >> 4) as usize;
+                if cached.masks[index].is_none() {
+                    builds.push((*key, index));
+                }
+            }
+        }
+        let helpers = std::thread::available_parallelism()
+            .map_or(1, |n| n.get().div_ceil(2))
+            .min(builds.len() / MASKS_PER_HELPER);
+        if helpers <= 1 {
+            return;
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let mut built: Vec<(usize, Arc<RandomTickMask>)> = std::thread::scope(|scope| {
+            let build = || {
+                let mut out = Vec::new();
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some((key, section)) = builds.get(i) else {
+                        return out;
+                    };
+                    // The worker's own lookup of the chunk the walk above
+                    // refreshed: the caller's map holds it for this whole
+                    // call, so the section it pins is the one to read.
+                    let chunk = chunk(key).expect("the chunk refreshed above");
+                    let mut blocks = [0u32; 4096];
+                    chunk.sections[*section].blocks.unpack(&mut blocks);
+                    out.push((i, Arc::new(RandomTickMask::of(&blocks, candidate))));
+                }
+            };
+            // The tick thread waits on the helpers instead of building its
+            // share: the mask builds must leave it entirely (the freed core
+            // is the game's other threads'), unlike the save path's writer,
+            // which builds as one of the workers.
+            let threads: Vec<_> = (0..helpers)
+                .filter_map(|_| std::thread::Builder::new().spawn_scoped(scope, build).ok())
+                .collect();
+            if threads.is_empty() {
+                // Every spawn refused: today's lazy path built these masks
+                // on this thread anyway, so building them here is the old
+                // cost, never worse.
+                build()
+            } else {
+                let mut built = Vec::new();
+                for t in threads {
+                    built.extend(t.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
+                }
+                built
+            }
+        });
+        built.sort_unstable_by_key(|(i, _)| *i);
+        for ((key, index), (_, mask)) in builds.iter().zip(built) {
+            // The same entry as the walk above: nothing ran on this thread
+            // in between, and no other thread reaches the cache.
+            if let Some(cached) = self.chunks.get_mut(key) {
+                cached.masks[*index] = Some(mask);
+            }
         }
     }
     fn refresh<'a>(
@@ -278,6 +369,123 @@ mod tests {
             [from(top), from(top + 16), from(top + 1000)],
             [Some(top), None, None]
         );
+    }
+
+    #[test]
+    fn prefetched_masks_match_the_lazy_ones_and_survive_invalidation() {
+        use crate::blocks::{Fluid, RenderShape, Sounds, StateFacts};
+
+        fn facts(random_ticks: &[bool]) -> BlockFacts {
+            let sound = |s: &str| Sounds {
+                volume: 1.0,
+                pitch: 1.0,
+                break_sound: s.into(),
+                step: s.into(),
+                place: s.into(),
+                hit: s.into(),
+                fall: s.into(),
+            };
+            let template = StateFacts {
+                name: "test:block".into(),
+                emission: 0,
+                dampening: 0,
+                skylight_down: true,
+                shape_occlusion: true,
+                can_occlude: true,
+                solid_render: true,
+                hardness: 1.5,
+                requires_tool: false,
+                replaceable: false,
+                random_ticks: false,
+                block_entity: false,
+                render_shape: RenderShape::Model,
+                full_collision: true,
+                friction: 0.6,
+                explosion_resistance: 6.0,
+                item: "test:block".into(),
+                sounds: sound("stone"),
+                fluid: Fluid::None,
+                fluid_level: 0,
+                fluid_falling: false,
+                waterlogged: false,
+                random_offset: false,
+                outline_offset: false,
+                legacy_solid: true,
+                sturdy_full: 0,
+                classes: ["TestBlock".into()].into(),
+                outline: Arc::new([]),
+                outline_edges: Arc::new([]),
+                map_color: 0,
+            };
+            BlockFacts {
+                states: random_ticks
+                    .iter()
+                    .enumerate()
+                    .map(|(id, &ticking)| {
+                        let mut state = template.clone();
+                        state.name = format!("test:block_{id}").into();
+                        state.random_ticks = ticking;
+                        state
+                    })
+                    .collect(),
+                air: BlockStateId(0),
+            }
+        }
+
+        // States 1 and 2 tick, air and 3 do not.
+        let facts = facts(&[false, true, true, false]);
+        let candidate = |id: u32| id == 1 || id == 2;
+        let layout = crate::chunk::ColumnLayout::new(-64, 2096).unwrap();
+        let chunks: FxHashMap<(i32, i32), Arc<Chunk>> = (-12..12)
+            .map(|x| {
+                let mut c = Arc::new(Chunk::with_layout(x, 0, layout));
+                // Two ticking sections per chunk: one uniformly ticking, one
+                // mixed with air, so each chunk misses two masks.
+                Arc::make_mut(&mut Arc::make_mut(&mut c).sections[4]).blocks =
+                    crate::chunk::Section::from_blocks(&[1; 4096]);
+                Arc::make_mut(&mut Arc::make_mut(&mut c).sections[17]).blocks =
+                    crate::chunk::Section::from_blocks(&std::array::from_fn(|j| {
+                        if j % 2 == 0 { 2 } else { 0 }
+                    }));
+                ((x, 0), c)
+            })
+            .collect();
+        let keys: Vec<(i32, i32)> = (-12..12).map(|x| (x, 0)).collect();
+
+        // Every `masked` read after a prefetch produces exactly what the lazy
+        // path alone produces: the same sections in the same order with masks
+        // of the same content.
+        let mut lazy = RandomTickSections::default();
+        let mut rushed = RandomTickSections::default();
+        rushed.prefetch(&keys, &|k| chunks.get(k), &candidate);
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        for &key in &keys {
+            let c = &chunks[&key];
+            lazy.masked(key, c, &facts, |id| candidate(id), &mut a);
+            rushed.masked(key, c, &facts, |id| candidate(id), &mut b);
+            assert_eq!(a, b, "prefetched masks at {key:?}");
+        }
+        // And the prefetched slots hold the same masks the lazy build made.
+        assert_eq!(
+            lazy.chunks[&(0, 0)].masks[4].clone(),
+            rushed.chunks[&(0, 0)].masks[4].clone()
+        );
+
+        // An edit after the prefetch (the chunk replaced at the same key):
+        // the identity checks drop the stale mask and `masked` rebuilds it,
+        // reading exactly what a cache that never saw the old chunk reads.
+        let mut edited = chunks.clone();
+        let mut c = Arc::new(Chunk::with_layout(0, 0, layout));
+        Arc::make_mut(&mut Arc::make_mut(&mut c).sections[4]).blocks =
+            crate::chunk::Section::from_blocks(&[2; 4096]);
+        edited.insert((0, 0), c);
+        let mut stale = RandomTickSections::default();
+        stale.prefetch(&keys, &|k| chunks.get(k), &candidate);
+        stale.masked((0, 0), &edited[&(0, 0)], &facts, |id| candidate(id), &mut a);
+        let mut fresh = RandomTickSections::default();
+        fresh.masked((0, 0), &edited[&(0, 0)], &facts, |id| candidate(id), &mut b);
+        assert_eq!(a, b, "an edited chunk reads its masks again");
     }
 }
 
