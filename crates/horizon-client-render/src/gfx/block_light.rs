@@ -72,6 +72,8 @@ impl BlockLight {
     pub fn update(
         &mut self,
         queue: &wgpu::Queue,
+        uploads: &mut super::upload::Uploads,
+        encoder: &mut wgpu::CommandEncoder,
         camera: DVec3,
         sections: &FxHashMap<SectionKey, Vec<([i32; 3], u32)>>,
         revision: u64,
@@ -83,7 +85,8 @@ impl BlockLight {
             .to_array()
             .map(|v| v * STEP);
         let corner = (glam::IVec3::from(origin).as_dvec3() - camera).as_vec3();
-        queue.write_buffer(
+        uploads.buffer(
+            encoder,
             &self.grid,
             0,
             bytemuck::cast_slice(&[corner.x, corner.y, corner.z, CELL]),

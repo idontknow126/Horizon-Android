@@ -44,6 +44,9 @@ pub(super) struct CreatureScratch {
     guest_ids: Vec<(u32, u32)>,
     index: horizon_client::fast_hash::FxHashMap<u32, u32>,
     live: horizon_client::fast_hash::FxHashSet<u32>,
+    /// The broad phase over the snapshot, refilled from it each tick with
+    /// its buffers kept (same reuse shape as `snapshot`/`index`).
+    grid: horizon_client::mobs::seen_grid::SeenGrid,
 }
 
 /// The world impact sound after successful arrow damage, including self-shots.
@@ -956,8 +959,8 @@ impl Game<'_> {
             let mut keep = std::mem::take(&mut scratch.keep);
             keep.clear();
             keep.reserve(mobs.len());
-            let mut grid =
-                horizon_client::mobs::seen_grid::SeenGrid::new(snapshot.iter().map(|s| s.bounds));
+            let mut grid = std::mem::take(&mut scratch.grid);
+            grid.rebuild(snapshot.iter().map(|s| s.bounds));
             // All but the snapshot is the same for every mob of the tick, so
             // build it once: the player view and the teams scan every UUID.
             self.leash_boats = self
@@ -1152,12 +1155,14 @@ impl Game<'_> {
                 horizon_client::mobs::apply_mob_pushes(m, &mut pushes);
             }
             level_random = random_scratch;
-            // The snapshot and its index go back with their capacity kept:
-            // the next tick clears and refills them instead of allocating
-            // both again. Nothing reads them past this tick, so only the
-            // buffers are reused, never their contents.
+            // The snapshot, its index, and the grid over it go back with
+            // their capacity kept: the next tick clears and refills them
+            // instead of allocating them again. Nothing reads them past
+            // this tick, so only the buffers are reused, never their
+            // contents.
             scratch.snapshot = snapshot;
             scratch.index = index;
+            scratch.grid = grid;
         }
         self.world.random = level_random;
         if let Some(host) = self.lan.as_mut()

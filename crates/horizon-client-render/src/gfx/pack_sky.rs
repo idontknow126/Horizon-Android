@@ -278,7 +278,13 @@ impl PackSky {
     /// fan while the sun is near the horizon, the sun and the moon, the stars and, with the
     /// camera low, the void. `tilt` is the pack's `sunPathRotation` (degrees): the sun, moon
     /// and stars turn with it (7.1).
-    pub fn prepare(&self, queue: &wgpu::Queue, frame: &super::Frame, tilt: f32) -> Vec<Part> {
+    pub fn prepare(
+        &self,
+        uploads: &mut super::upload::Uploads,
+        encoder: &mut wgpu::CommandEncoder,
+        frame: &super::Frame,
+        tilt: f32,
+    ) -> Vec<Part> {
         let turn = super::pack_uniforms::tilt_matrix(tilt);
         let sun_angle = frame.sky.sun_angle.to_radians();
         // The fan turns to the other horizon in the afternoon (terrain.wgsl's sunrise_weight).
@@ -292,7 +298,7 @@ impl PackSky {
             sunrise: frame.sky.sunrise_color,
             sun: [theta.cos(), theta.sin(), brightness.clamp(0.0, 1.0), 0.0],
         };
-        queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
+        uploads.buffer(encoder, &self.uniform, 0, bytemuck::bytes_of(&uniform));
         // The sun's quad, then the moon's (Game::celestial_geometry), as triangles.
         let quads = frame
             .celestial
@@ -309,7 +315,12 @@ impl PackSky {
                 color: v.color,
             })
             .collect();
-        queue.write_buffer(&self.celestial, 0, bytemuck::cast_slice(&triangles));
+        uploads.buffer(
+            encoder,
+            &self.celestial,
+            0,
+            bytemuck::cast_slice(&triangles),
+        );
         let [sky, sunset, stars, void] = self.ranges.clone();
         let part = |stage, textured, range| Part {
             stage,

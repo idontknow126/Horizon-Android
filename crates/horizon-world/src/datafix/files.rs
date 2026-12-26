@@ -738,7 +738,7 @@ fn upgrade_regions(
     let limits = Limits::default();
     for path in files_with_suffix(folder, ".mca") {
         progress.check()?;
-        let mut region = RegionFile::open(&path)?;
+        let region = RegionFile::open(&path)?;
         let positions: Vec<_> = region.chunks().map(|(p, _)| p).collect();
         let mut records = Vec::new();
         for pos in positions {
