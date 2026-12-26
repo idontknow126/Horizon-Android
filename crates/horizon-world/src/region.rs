@@ -10,6 +10,7 @@ use horizon_core::position::ChunkPos;
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
+    os::unix::fs::FileExt,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -313,16 +314,18 @@ impl RegionFile {
             .map(|(i, _)| (position(self.position, i), self.timestamps[i]))
     }
 
-    pub fn read(&mut self, chunk: ChunkPos) -> io::Result<Option<ChunkRecord>> {
+    /// Cursor-free reads (`pread`): the save cache shares one `RegionFile`
+    /// between concurrent readers under a read lock, so the file cursor must
+    /// not move (the external-`.mcc` branch opens a private handle).
+    pub fn read(&self, chunk: ChunkPos) -> io::Result<Option<ChunkRecord>> {
         let i = slot(self.position, chunk)?;
         let offset = self.offsets[i];
         if offset == 0 {
             return Ok(None);
         }
-        self.file
-            .seek(SeekFrom::Start(u64::from(offset >> 8) * SECTOR as u64))?;
+        let start = u64::from(offset >> 8) * SECTOR as u64;
         let mut header = [0; 5];
-        self.file.read_exact(&mut header)?;
+        self.file.read_exact_at(&mut header, start)?;
         let len = u32::from_be_bytes(header[..4].try_into().unwrap()) as usize;
         if len < 1 || len as u64 + 4 > (u64::from(offset & 255) * SECTOR as u64) {
             return Err(invalid("invalid chunk payload length"));
@@ -343,7 +346,7 @@ impl RegionFile {
             data
         } else {
             let mut data = vec![0; len - 1];
-            self.file.read_exact(&mut data)?;
+            self.file.read_exact_at(&mut data, start + 5)?;
             data
         };
         Ok(Some(ChunkRecord {

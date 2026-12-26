@@ -622,6 +622,39 @@ def summarize(report):
     return failures
 
 
+def reopen_and_compare(world):
+    """Reopen-and-compare pass: read every Horizon-saved region chunk twice
+    through fresh file handles and require identical chunk content, with the
+    region files themselves byte-identical across the reads (a read must
+    never mutate the disk). Returns a failure count."""
+    import hashlib
+
+    ha = dimension(world) / 'region'
+    files = sorted(p for p in ha.glob('*.mca'))
+    if not files:
+        print('reopen pass: no region files under', ha)
+        return 1
+    hash_before = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
+    first = load_regions(ha)
+    second = load_regions(ha)
+    failures = 0
+    if first != second:
+        failures += 1
+        keys = sorted(set(first) | set(second))
+        for key in keys:
+            if first.get(key) != second.get(key):
+                print(f'REOPEN DIFFERS at {key}')
+                break
+    hash_after = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
+    for name in sorted(set(hash_before) | set(hash_after)):
+        if hash_before.get(name) != hash_after.get(name):
+            print(f'REOPEN MUTATED {name}')
+            failures += 1
+    print(f'reopen pass: {len(first)} chunks read twice over {len(files)} region file(s),',
+          'ok' if not failures else f'{failures} differences')
+    return failures
+
+
 # ---------------------------------------------------------------- main
 
 def main():
@@ -658,6 +691,7 @@ def main():
     print('comparing', v0, 'with', h)
     report = compare_worlds(v0, h)
     failures += summarize(report)
+    failures += reopen_and_compare(h)
     if not args.skip_vanilla_load:
         shutil.rmtree(RUN / 'v1', ignore_errors=True)
         shutil.copytree(h, RUN / 'v1' / 'world')

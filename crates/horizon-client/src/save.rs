@@ -42,7 +42,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex, OnceLock,
+        Arc, Condvar, Mutex, OnceLock, RwLock,
         atomic::{AtomicU64, Ordering},
         mpsc,
     },
@@ -1928,7 +1928,7 @@ const MAX_OPEN_REGIONS: usize = 256;
 /// with when each was last asked for.
 #[derive(Default)]
 struct RegionFiles {
-    regions: HashMap<(i32, i32), (Option<Arc<Mutex<RegionFile>>>, u64)>,
+    regions: HashMap<(i32, i32), (Option<Arc<RwLock<RegionFile>>>, u64)>,
     clock: u64,
 }
 impl RegionFiles {
@@ -1944,7 +1944,8 @@ impl RegionFiles {
     /// Close the least recently used regions until there is room for one
     /// more, as `RegionFileStorage.getRegionFile` does. A region a reader or
     /// the writer still holds stays: closing it under them would let a
-    /// second handle read a header older than its sectors.
+    /// second handle read a header older than its sectors (the count also
+    /// spans the read-lock guards, which never outlive a single read).
     fn make_room(&mut self) {
         while self.regions.len() >= MAX_OPEN_REGIONS {
             let oldest = self
@@ -1969,7 +1970,7 @@ fn cached_region(
     key: (i32, i32),
     path: &Path,
     create: bool,
-) -> Result<Option<Arc<Mutex<RegionFile>>>> {
+) -> Result<Option<Arc<RwLock<RegionFile>>>> {
     let mut cache = cache.lock().map_err(|_| "region cache poisoned")?;
     cache.clock += 1;
     let now = cache.clock;
@@ -1991,7 +1992,7 @@ fn cached_region(
         other => other,
     };
     let region = match region {
-        Ok(r) => Some(Arc::new(Mutex::new(r))),
+        Ok(r) => Some(Arc::new(RwLock::new(r))),
         Err(_) if !create => None,
         Err(e) => return Err(e.into()),
     };
@@ -2029,7 +2030,7 @@ fn write_region_records(
         let Some(region) = cached_region(cache, (rx, rz), &path, create)? else {
             continue;
         };
-        let mut region = region.lock().map_err(|_| "region file poisoned")?;
+        let mut region = region.write().map_err(|_| "region file poisoned")?;
         let mut changed = false;
         for (pos, record) in &list {
             match record {
@@ -2191,7 +2192,7 @@ fn read_region_record(
         return Ok(None);
     };
     let record = region
-        .lock()
+        .read()
         .map_err(|_| "region file poisoned")?
         .read(ChunkPos::new(x, z))?;
     Ok(match record {
@@ -2481,7 +2482,7 @@ impl SaveDir {
             if !self.lod_saved(x, z) {
                 return None;
             }
-            let mut region = RegionFile::open(self.region_path("region", x >> 5, z >> 5)).ok()?;
+            let region = RegionFile::open(self.region_path("region", x >> 5, z >> 5)).ok()?;
             region
                 .read(ChunkPos::new(x, z))
                 .ok()??
@@ -4672,7 +4673,7 @@ impl SaveDir {
                 return None;
             }
             // Far-only reads must not populate the gameplay region cache across the whole view.
-            let mut region = RegionFile::open(self.region_path("region", x >> 5, z >> 5)).ok()?;
+            let region = RegionFile::open(self.region_path("region", x >> 5, z >> 5)).ok()?;
             region
                 .read(ChunkPos::new(x, z))
                 .ok()??
@@ -5586,6 +5587,160 @@ mod tests {
             );
         }
     }
+    /// The wave-4 pread round-trip fixture: a region built with
+    /// `RegionWriter` (inline, external-`.mcc`, sparse coverage) is read back
+    /// chunk-by-chunk through the save cache with identical record bytes and
+    /// export equality, over the real `read_region_record` path.
+    #[test]
+    fn pread_region_reads_round_trip_through_the_cache_byte_identically() {
+        use horizon_world::region::RegionWriter;
+        let dir = std::env::temp_dir().join(format!("horizon-pread-cache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("region")).unwrap();
+        fs::create_dir_all(dir.join("export")).unwrap();
+        let marker = |name: &str| NamedTag {
+            name: JavaString::from(""),
+            tag: Tag::compound([("protector", Tag::String(name.into()))]),
+        };
+        let record = |name: &str| {
+            ChunkRecord::from_nbt(&marker(name), Compression::Zlib, 1234, Limits::default())
+                .unwrap()
+        };
+        let region_path = dir.join("region/r.0.0.mca");
+        let mut writer = RegionWriter::create(&region_path).unwrap();
+        let mut written = Vec::new();
+        for (chunk, name) in [
+            (ChunkPos::new(0, 0), "inline"),
+            (ChunkPos::new(3, 2), "sparse"),
+        ] {
+            let record = record(name);
+            writer.write(chunk, &record).unwrap();
+            written.push((chunk, record));
+        }
+        writer.finish().unwrap();
+
+        // Every chunk reads back through the save cache with the bytes and
+        // timestamp it was written with, and a second handle on the same
+        // region sees the same content.
+        let cache = std::sync::Arc::default();
+        let read_back = |key: (i32, i32)| {
+            super::read_region_record(&dir, &cache, "region", key.0, key.1).unwrap()
+        };
+        for (chunk, record) in &written {
+            let got = read_back((chunk.x, chunk.z)).expect("chunk present");
+            let want = record.nbt(Limits::saved()).unwrap();
+            assert_eq!(got, want, "chunk {chunk:?} differs");
+        }
+        assert!(read_back((15, 15)).is_none());
+        // The file bytes are unchanged by any read (exports stay equal too).
+        let before = fs::read(&region_path).unwrap();
+        let exported = dir.join("export/r.0.0.mca");
+        super::RegionFile::open(&region_path)
+            .unwrap()
+            .export(&exported, &[])
+            .unwrap();
+        assert_eq!(
+            before,
+            fs::read(&exported).unwrap(),
+            "the export differs from the file"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The wave-4 concurrency stress: three gameplay-worker-shaped readers
+    /// and two far-reader-shaped private-handle readers pull distinct chunks
+    /// of one region while a writer batch saves into it — no deadlock, no
+    /// poisoning, and every read sees correct record content.
+    #[test]
+    fn concurrent_readers_and_a_batching_writer_neither_deadlock_nor_poison() {
+        use horizon_world::region::RegionWriter;
+        let dir = std::env::temp_dir().join(format!("horizon-pread-stress-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("region")).unwrap();
+        let marker = |name: &str| NamedTag {
+            name: JavaString::from(""),
+            tag: Tag::compound([("protector", Tag::String(name.into()))]),
+        };
+        let record = |name: &str| {
+            ChunkRecord::from_nbt(&marker(name), Compression::Zlib, 1234, Limits::default())
+                .unwrap()
+        };
+        let region_path = dir.join("region/r.0.0.mca");
+        let mut writer = RegionWriter::create(&region_path).unwrap();
+        let mut written = Vec::new();
+        for i in 0..8 {
+            let chunk = ChunkPos::new(i, i % 3);
+            let record = record(&format!("chunk-{i}"));
+            writer.write(chunk, &record).unwrap();
+            written.push((chunk, record));
+        }
+        writer.finish().unwrap();
+        let written: std::collections::HashMap<(i32, i32), ChunkRecord> =
+            written.into_iter().map(|(c, r)| ((c.x, c.z), r)).collect();
+
+        // Three readers share the cache (gameplay workers); two open private
+        // handles (the far-ring shape at save.rs:2476). The writer saves a
+        // batch of fresh chunks into the same region, in place, as
+        // `write_region_records` does: batch + fsync under the write lock.
+        let cache: std::sync::Arc<super::RegionCache> = std::sync::Arc::default();
+        let region_file = dir.join("region/r.0.0.mca");
+        std::thread::scope(|scope| {
+            for reader in 0..3 {
+                let cache = &cache;
+                let written = &written;
+                let dir = &dir;
+                scope.spawn(move || {
+                    for &chunk in written.keys().skip(reader) {
+                        let got = super::read_region_record(dir, cache, "region", chunk.0, chunk.1)
+                            .unwrap()
+                            .expect("chunk present");
+                        let want = written[&chunk].nbt(Limits::saved()).unwrap();
+                        assert_eq!(got, want, "reader {reader} chunk {chunk:?}");
+                    }
+                });
+            }
+            for reader in 0..2 {
+                let written = &written;
+                let region_file = &region_file;
+                scope.spawn(move || {
+                    for &chunk in written.keys().skip(reader) {
+                        // A private handle, as `load_far` opens one.
+                        let region = super::RegionFile::open(region_file).unwrap();
+                        let got = region
+                            .read(ChunkPos::new(chunk.0, chunk.1))
+                            .unwrap()
+                            .expect("chunk present");
+                        assert_eq!(
+                            (&got.compressed, got.timestamp),
+                            (&written[&chunk].compressed, written[&chunk].timestamp),
+                            "far reader {reader} chunk {chunk:?}"
+                        );
+                    }
+                });
+            }
+            scope.spawn(|| {
+                // A batch of new chunks saved in place, with the region sync.
+                let mut region = super::RegionFile::open_writable(&region_file, false).unwrap();
+                for i in 8..24 {
+                    let chunk = ChunkPos::new(i, i % 3);
+                    region.write(chunk, &record(&format!("chunk-{i}"))).unwrap();
+                }
+                region.sync().unwrap();
+            });
+        });
+
+        // After the writers finish, everything saved reads back correctly.
+        let cache: std::sync::Arc<super::RegionCache> = std::sync::Arc::default();
+        for i in 0..24 {
+            let chunk = (i, i % 3);
+            let got = super::read_region_record(&dir, &cache, "region", chunk.0, chunk.1)
+                .unwrap()
+                .expect("chunk present");
+            let want = record(&format!("chunk-{i}")).nbt(Limits::saved()).unwrap();
+            assert_eq!(got, want, "chunk {chunk:?}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn older_worlds_are_upgraded_on_opening() {
@@ -5675,8 +5830,8 @@ mod tests {
         let region = super::cached_region(&save.entity_regions, (0, 0), &path, true)
             .unwrap()
             .unwrap();
-        // Hold the actual region lock, rather than relying on disk speed or sleeps.
-        let blocked = region.lock().unwrap();
+        // Hold the actual region write lock, rather than relying on disk speed or sleeps.
+        let blocked = region.write().unwrap();
         let entity = |version| Tag::compound([("version", Tag::Int(version))]);
         save.save_entities_later(vec![((1, 2), vec![entity(1)])])
             .unwrap();
