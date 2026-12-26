@@ -245,7 +245,11 @@ fn build_world(side: usize, facts: &BlockFacts) -> (HashMap<(i32, i32), Arc<Chun
                     .wrapping_add(1442695040888963407);
                 let profile = if section < SURFACE_SECTION {
                     // Roughly one underground section in six holds lava.
-                    if seed.is_multiple_of(6) { "lava" } else { "underground" }
+                    if seed.is_multiple_of(6) {
+                        "lava"
+                    } else {
+                        "underground"
+                    }
                 } else if section == SURFACE_SECTION {
                     "surface"
                 } else {
