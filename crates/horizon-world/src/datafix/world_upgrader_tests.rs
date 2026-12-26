@@ -38,7 +38,7 @@ fn write_chunks(file: &Path, chunks: &[(ChunkPos, Tag)]) {
 }
 
 fn read_chunk(file: &Path, pos: ChunkPos) -> Option<Tag> {
-    let mut region = RegionFile::open(file).unwrap();
+    let region = RegionFile::open(file).unwrap();
     region
         .read(pos)
         .unwrap()
