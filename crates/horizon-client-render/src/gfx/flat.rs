@@ -95,6 +95,9 @@ pub struct Flat {
     /// Segments of `range_data` by index source: (source, first range,
     /// ranges).
     segments: Vec<(Source, u64, u64)>,
+    /// Scratch for `plan`'s draws grouped by index source, with each
+    /// source's list of ranges.
+    plan_scratch: Vec<(Source, Vec<Range>)>,
     /// Reusable scratch for `add` block-id uploads and `prepare` compute bind groups.
     id_scratch: Vec<u32>,
     segment_groups: Vec<(wgpu::BindGroup, u32)>,
@@ -248,14 +251,19 @@ fn plan(
     calls: &mut Vec<Call>,
     ranges: &mut Vec<Range>,
     segments: &mut Vec<(Source, u64, u64)>,
+    by_source: &mut Vec<(Source, Vec<Range>)>,
 ) -> Plan {
     calls.clear();
     ranges.clear();
     segments.clear();
+    // Scratch reuse: keep each source's list's capacity, but forget which
+    // sources own them — stale entries stay empty and are dropped below.
+    for (_, list) in by_source.iter_mut() {
+        list.clear();
+    }
     let (mut phase1_calls, mut solid_calls) = (None, None);
     let mut shadow_calls = [None; 2];
     let mut total = 0u64;
-    let mut by_source: Vec<(Source, Vec<Range>)> = Vec::new();
     for (i, (d, &(page, sorted))) in draws.iter().zip(pages).enumerate() {
         if i == phase1_draws {
             phase1_calls.get_or_insert(calls.len());
@@ -296,9 +304,10 @@ fn plan(
         }
         total += u64::from(d[0]);
     }
-    for (source, list) in by_source {
-        segments.push((source, ranges.len() as u64, list.len() as u64));
-        ranges.extend(list);
+    by_source.retain(|(_, list)| !list.is_empty());
+    for (source, list) in by_source.iter() {
+        segments.push((*source, ranges.len() as u64, list.len() as u64));
+        ranges.extend_from_slice(list);
         let padded = (ranges.len() as u64).next_multiple_of(align);
         ranges.resize(padded as usize, [0; 4]);
     }
@@ -428,6 +437,7 @@ impl Flat {
             range_capacity: 1,
             range_data: Vec::new(),
             segments: Vec::new(),
+            plan_scratch: Vec::new(),
             id_scratch: Vec::new(),
             segment_groups: Vec::new(),
             empty: buffer(device, "No sorted indices", 16, storage_usage),
@@ -571,6 +581,7 @@ impl Flat {
             &mut self.calls,
             &mut self.range_data,
             &mut self.segments,
+            &mut self.plan_scratch,
         );
         self.phase1_calls = phase1_calls;
         self.solid_calls = solid_calls;
@@ -865,6 +876,7 @@ mod tests {
             &mut calls,
             &mut ranges,
             &mut segments,
+            &mut Vec::new(),
         );
         assert_eq!(total, 6 * 13);
         assert_eq!(phase1_calls, solid_calls);
@@ -914,6 +926,7 @@ mod tests {
             &mut calls,
             &mut ranges,
             &mut segments,
+            &mut Vec::new(),
         );
         assert_eq!((plan.solid_calls, plan.shadow_calls), (3, [4, 5]));
         let call = |page, first, count| Call { page, first, count };
@@ -941,6 +954,7 @@ mod tests {
             &mut calls,
             &mut ranges,
             &mut segments,
+            &mut Vec::new(),
         );
         assert_eq!(
             plan,
@@ -965,6 +979,43 @@ mod tests {
         assert_eq!(segments[1], (Source::Seen, 4, 2));
         assert_eq!(ranges[4], [6, 0, 256, 0]);
         assert_eq!(ranges[5], [24, 1, 1024, 1]);
+    }
+
+    /// `plan` reuses its caller-owned scratch: a second run on the same
+    /// scratch produces the same output as a fresh one.
+    #[test]
+    fn plan_reuses_the_by_source_scratch() {
+        let (draws, pages, solid) = sample();
+        let (mut calls, mut ranges, mut segments, mut by_source) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let first = plan(
+            &draws,
+            &pages,
+            solid,
+            solid,
+            [draws.len(); 2],
+            4,
+            &mut calls,
+            &mut ranges,
+            &mut segments,
+            &mut by_source,
+        );
+        let (first_ranges, first_segments) = (ranges.clone(), segments.clone());
+        let fresh = plan(
+            &draws,
+            &pages,
+            solid,
+            solid,
+            [draws.len(); 2],
+            4,
+            &mut calls,
+            &mut ranges,
+            &mut segments,
+            &mut by_source,
+        );
+        assert_eq!(first, fresh);
+        assert_eq!(ranges, first_ranges);
+        assert_eq!(segments, first_segments);
     }
 
     /// The compute pass writes exactly the indices the per-section draws
@@ -1056,6 +1107,7 @@ mod tests {
                 &mut calls,
                 &mut ranges,
                 &mut segments,
+                &mut Vec::new(),
             );
             // Phase 2's draws as the test leaves them: instance counts of 0,
             // 1 where it saw the section.
