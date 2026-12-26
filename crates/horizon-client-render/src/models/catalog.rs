@@ -298,16 +298,25 @@ impl StateModels {
         out.clear();
         self.each_seeded(state, seed, |(variant, model)| out.push((variant, model)))
     }
-    /// The models a block draws at `position`, into `out` (cleared first):
-    /// `collect` for the mesher, which reuses one list for every block.
-    pub fn models_at<'a>(
-        &'a self,
+    /// The models a block draws at `position`, as indices into [`Self::model`]
+    /// (`out` cleared first): `collect` for the mesher, which reuses one list
+    /// for every block. Indices keep the list borrow-free, so the mesher's
+    /// per-worker scratch can hold its capacity across sections.
+    pub fn models_at(
+        &self,
         state: BlockStateId,
         position: BlockPos,
-        out: &mut Vec<&'a BakedModel>,
+        out: &mut Vec<u32>,
     ) -> Result<()> {
         out.clear();
-        self.each_seeded(state, position_seed(position), |(_, model)| out.push(model))
+        let (choice, selected) = self.state(state).ok_or("unbound gallery block state")?;
+        let mut random = LegacyRandom::new(position_seed(position));
+        self.choices[*choice].for_each(selected, &mut random, |&model| out.push(model as u32))?;
+        Ok(())
+    }
+    /// The baked model at `index`, as handed out by [`Self::models_at`].
+    pub fn model(&self, index: u32) -> &BakedModel {
+        &self.baked[index as usize].1
     }
     fn each_seeded<'a>(
         &'a self,

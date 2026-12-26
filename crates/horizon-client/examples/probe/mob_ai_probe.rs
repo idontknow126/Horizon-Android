@@ -1152,7 +1152,7 @@ pub fn main() -> horizon_client::Result<()> {
             print(&mut out, 0, i, m, s.creative, world.game_time);
         }
         // No player has a chest open in the scenarios.
-        let lid_openers = std::collections::HashMap::new();
+        let lid_openers = horizon_client::fast_hash::FxHashMap::default();
         // The MobWorld every step sees, over a snapshot of the mobs.
         macro_rules! mob_world {
             ($snapshot:expr) => {

@@ -28,6 +28,24 @@ use horizon_core::{
 };
 use std::sync::Arc;
 
+/// Reused buffers for `tick_creature_entities`: cleared and refilled each
+/// tick, capacity kept, so a steady tick allocates nothing here.
+#[derive(Default)]
+pub(super) struct CreatureScratch {
+    killed: Vec<Mob>,
+    snapshot: Vec<Seen>,
+    events: Vec<MobEvent>,
+    dead: Vec<Mob>,
+    corpses: Vec<Mob>,
+    /// (id, feet, width, height).
+    gone: Vec<(u32, Vec3, f64, f64)>,
+    keep: Vec<bool>,
+    /// The guests' entity ids by connection.
+    guest_ids: Vec<(u32, u32)>,
+    index: horizon_client::fast_hash::FxHashMap<u32, u32>,
+    live: horizon_client::fast_hash::FxHashSet<u32>,
+}
+
 /// The world impact sound after successful arrow damage, including self-shots.
 /// `AbstractArrow.onHitEntity`'s damage: the crit bonus comes from the
 /// arrow's own random.
@@ -867,28 +885,39 @@ impl Game<'_> {
     /// The entity phase of `tick_creatures`: every mob's tick, deaths, and the
     /// projectiles and effects that follow from them.
     pub(super) fn tick_creature_entities(&mut self) -> Result<()> {
+        // The tick's buffers, recycled from the last one: cleared and
+        // refilled below, their capacity kept.
+        let mut scratch = std::mem::take(&mut self.tick_scratch.creatures);
         // LivingEntity.die runs when the killing blow lands: mobs killed
         // since the last tick (by the player, explosions...) die first.
-        let killed: Vec<Mob> = self
-            .mobs
-            .iter()
-            .filter(|m| !m.alive() && !m.removed && !self.died.contains(&m.id))
-            .cloned()
-            .collect();
-        for m in killed {
+        let mut killed = std::mem::take(&mut scratch.killed);
+        killed.clear();
+        killed.extend(
+            self.mobs
+                .iter()
+                .filter(|m| !m.alive() && !m.removed && !self.died.contains(&m.id))
+                .cloned(),
+        );
+        for m in killed.drain(..) {
             self.died.insert(m.id);
             self.mob_died(&m);
         }
+        scratch.killed = killed;
         // Their victims have been looted and mourned: no charged creeper is
         // waiting any more.
         self.combat.charged_exploders.clear();
         self.combat.exploded.clear();
         let uuid = self.level.player_uuid;
-        let mut snapshot: Vec<Seen> = self.mobs.iter().map(|m| seen(m, uuid)).collect();
-        let mut events = Vec::new();
+        let mut snapshot = std::mem::take(&mut scratch.snapshot);
+        snapshot.clear();
+        snapshot.extend(self.mobs.iter().map(|m| seen(m, uuid)));
+        let mut events = std::mem::take(&mut scratch.events);
+        events.clear();
         let mut mobs = std::mem::take(&mut self.mobs);
-        let mut dead = Vec::new();
-        let mut corpses = Vec::new();
+        let mut dead = std::mem::take(&mut scratch.dead);
+        dead.clear();
+        let mut corpses = std::mem::take(&mut scratch.corpses);
+        corpses.clear();
         let mut died = std::mem::take(&mut self.died);
         let ticking = self.entity_ticking_area();
         // With guests on, each mob sees its nearest player (game/lan_mobs.rs).
@@ -900,15 +929,14 @@ impl Game<'_> {
         };
         // The guests' entity ids by connection, for the shulker bullets fired
         // at the guest a mob sees.
-        let guest_ids: Vec<(u32, u32)> = match self.lan.as_ref() {
-            Some(host) if !guests.is_empty() => host
-                .hub
-                .guests
-                .iter()
-                .map(|g| (g.conn, g.entity_id as u32))
-                .collect(),
-            _ => Vec::new(),
-        };
+        let mut guest_ids = std::mem::take(&mut scratch.guest_ids);
+        guest_ids.clear();
+        match self.lan.as_ref() {
+            Some(host) if !guests.is_empty() => {
+                guest_ids.extend(host.hub.guests.iter().map(|g| (g.conn, g.entity_id as u32)))
+            }
+            _ => {}
+        }
         let mut guest_events = Vec::new();
         // The block writes since the last tick: mobs re-path around them.
         let path_writes = self
@@ -917,14 +945,17 @@ impl Game<'_> {
             .get_or_insert_with(Vec::new)
             .split_off(0);
         // The mobs whose bodies go this tick: (id, feet, width, height).
-        let mut gone = Vec::new();
+        let mut gone = std::mem::take(&mut scratch.gone);
+        gone.clear();
         let level_random;
         {
             // The level random, lent to the mobs (brain behaviours draw from
             // it) and taken back after their ticks.
-            let mut scratch = self.world.random.clone();
+            let mut random_scratch = self.world.random.clone();
             let mut pushes = horizon_client::mobs::PendingPushes::default();
-            let mut keep = Vec::with_capacity(mobs.len());
+            let mut keep = std::mem::take(&mut scratch.keep);
+            keep.clear();
+            keep.reserve(mobs.len());
             let mut grid =
                 horizon_client::mobs::seen_grid::SeenGrid::new(snapshot.iter().map(|s| s.bounds));
             // All but the snapshot is the same for every mob of the tick, so
@@ -952,10 +983,8 @@ impl Game<'_> {
             let shared_teams = base.teams;
             // Each mob keeps its snapshot slot all tick; the first slot of an
             // id answers, as a scan would.
-            let mut index = horizon_client::fast_hash::FxHashMap::<u32, u32>::with_capacity_and_hasher(
-                snapshot.len(),
-                Default::default(),
-            );
+            let mut index = std::mem::take(&mut scratch.index);
+            index.clear();
             for (i, s) in snapshot.iter().enumerate() {
                 index.entry(s.id).or_insert(i as u32);
             }
@@ -1043,8 +1072,7 @@ impl Game<'_> {
                     let player = w.player;
                     if moved_host {
                         host_player = player;
-                    } else if moved_single_guest
-                        && let Some((_, view_slot)) = single_guest.as_mut()
+                    } else if moved_single_guest && let Some((_, view_slot)) = single_guest.as_mut()
                     {
                         *view_slot = player;
                     }
@@ -1058,13 +1086,11 @@ impl Game<'_> {
                 horizon_client::mobs::apply_mob_pushes(m, &mut pushes);
                 horizon_client::mobs::blocks_changed(m, &path_changes);
                 let from = events.len();
-                let kept = m.tick(&w, &mut scratch, &mut events);
+                let kept = m.tick(&w, &mut random_scratch, &mut events);
                 let player = w.player;
                 if moved_host {
                     host_player = player;
-                } else if moved_single_guest
-                    && let Some((_, view_slot)) = single_guest.as_mut()
-                {
+                } else if moved_single_guest && let Some((_, view_slot)) = single_guest.as_mut() {
                     *view_slot = player;
                 }
                 // A killed mob's body is removed: its effects that act on
@@ -1119,12 +1145,13 @@ impl Game<'_> {
             if let Some((conn, Some(view))) = single_guest {
                 guests.push((conn, view));
             }
-            let mut flags = keep.into_iter();
-            mobs.retain(|_| flags.next().unwrap_or(true));
+            scratch.keep = keep;
+            let mut flags = scratch.keep.iter();
+            mobs.retain(|_| flags.next().copied().unwrap_or(true));
             for m in &mut mobs {
                 horizon_client::mobs::apply_mob_pushes(m, &mut pushes);
             }
-            level_random = scratch;
+            level_random = random_scratch;
         }
         self.world.random = level_random;
         if let Some(host) = self.lan.as_mut()
@@ -1132,9 +1159,9 @@ impl Game<'_> {
         {
             // A set: a scan of every mob for each binding is quadratic, and a
             // server's loaded mobs run into the thousands.
-            let live: horizon_client::fast_hash::FxHashSet<u32> =
-                mobs.iter().map(|m| m.id).collect();
-            bindings.retain(|id, _| live.contains(id));
+            scratch.live.clear();
+            scratch.live.extend(mobs.iter().map(|m| m.id));
+            bindings.retain(|id, _| scratch.live.contains(id));
             host.mob_players = bindings;
         }
         // The mobs added during the tick (into the emptied `self.mobs`) come
@@ -1147,11 +1174,13 @@ impl Game<'_> {
         }
         self.died = died;
         // ... and entity event 60 goes out as it is: the poof.
-        for (id, at, width, height) in gone {
+        for (id, at, width, height) in gone.drain(..) {
             let at = [at.x, at.y, at.z];
             self.lan_entity_event(id as i32, 60, at);
             self.death_poof(at, width, height);
         }
+        scratch.gone = gone;
+        scratch.guest_ids = guest_ids;
         self.sync_riders();
         self.tick_skeleton_traps();
         self.tick_apparition();
@@ -1160,10 +1189,11 @@ impl Game<'_> {
         self.merchant_tick();
         self.villager_item_sense();
         self.villager_pickups();
-        for m in dead {
+        for m in dead.drain(..) {
             self.mob_died(&m);
         }
-        for mut m in corpses {
+        scratch.dead = dead;
+        for mut m in corpses.drain(..) {
             let names: Vec<&'static str> = m
                 .extra
                 .effects
@@ -1173,6 +1203,10 @@ impl Game<'_> {
             let bounds = m.bounds();
             self.effects_on_death(&names, bounds, false, Some(m.id), Some(&mut m.random));
         }
+        scratch.corpses = corpses;
+        scratch.events = events;
+        self.tick_scratch.creatures = scratch;
+        let events = std::mem::take(&mut self.tick_scratch.creatures.events);
         self.handle_mob_events(events)?;
         self.lan_guest_mob_events(guest_events);
         self.tick_projectiles()?;
@@ -6808,7 +6842,7 @@ mod pearl_tests {
                 world.set(x, 4, z, water).unwrap();
             }
         }
-        let lid_openers = std::collections::HashMap::new();
+        let lid_openers = horizon_client::fast_hash::FxHashMap::default();
         let w = MobWorld {
             teams: Default::default(),
             world: &world,

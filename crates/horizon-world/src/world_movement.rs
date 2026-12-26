@@ -76,22 +76,43 @@ where
         request.bounds,
         request.max_step,
         request.on_ground,
-        |bounds| {
-            let mut shapes = entities.clone();
+        |bounds, shapes| {
+            // The entity selection is fixed for the whole movement, so each
+            // query borrows it instead of re-cloning the shapes per step; the
+            // buffer keeps its capacity between the two queries.
+            shapes.clear();
+            shapes.extend(entities.iter().map(StepCollider::Entity));
             if let Some(border) = world
                 .movement_border(request.entity, bounds)
                 .map_err(CollisionScanError::World)?
             {
-                shapes.push(border);
+                shapes.push(StepCollider::Owned(border));
             }
             for hit in
                 BlockCollisionScan::new(world, request.context, bounds, false, candidate_budget)?
             {
-                shapes.push(hit?.shape);
+                shapes.push(StepCollider::Owned(hit?.shape));
             }
-            Ok(shapes)
+            Ok(())
         },
     )
+}
+
+/// One collider in a step query: an entity shape borrowed from the selection
+/// made once per movement, or a shape owned by the query (world border, block
+/// hits). Iteration order matches the vanilla collection order either way.
+enum StepCollider<'a> {
+    Entity(&'a VoxelShape),
+    Owned(VoxelShape),
+}
+
+impl std::borrow::Borrow<VoxelShape> for StepCollider<'_> {
+    fn borrow(&self) -> &VoxelShape {
+        match self {
+            Self::Entity(shape) => shape,
+            Self::Owned(shape) => shape,
+        }
+    }
 }
 
 /// Entity-bearing CollisionGetter.noCollision, with block/context selection

@@ -138,6 +138,7 @@ fn reused_mesh_matches_fresh_geometry_across_sections_and_resource_reload() {
     custom.set(1, -252, 2, state("minecraft:chest"));
     let mut scratch = MeshScratch::default();
     let mut recycled = SectionMesh::default();
+    let mut models_buffer = None;
     // The same scratch and output buffers survive a resource reload. They must
     // contain no references into the previous RenderAssets or MeshTables.
     for reload in 0..2 {
@@ -178,6 +179,16 @@ fn reused_mesh_matches_fresh_geometry_across_sections_and_resource_reload() {
                 assert_eq!(scratch.padded.blocks.capacity(), 0);
                 assert_eq!(scratch.padded.light.capacity(), 0);
                 assert_eq!(scratch.visibility.capacity(), 0);
+                assert_eq!(scratch.models.capacity(), 0);
+            }
+            // The models list's capacity survives every section: once a dense
+            // section has grown it, no later section reallocates or moves it.
+            if std::ptr::eq(center, &dense) {
+                let models = (scratch.models.as_ptr(), scratch.models.capacity());
+                if let Some(previous) = models_buffer {
+                    assert_eq!(models, previous);
+                }
+                models_buffer = Some(models);
             }
             fresh.sort_solid();
             recycled.sort_solid();
