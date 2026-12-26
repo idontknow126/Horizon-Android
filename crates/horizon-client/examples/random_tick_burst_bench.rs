@@ -33,6 +33,7 @@ use horizon_world::{
 };
 use std::{
     alloc::{GlobalAlloc, Layout, System},
+    cell::Cell,
     collections::HashMap,
     sync::{
         Arc,
@@ -44,20 +45,43 @@ use std::{
 struct CountingAllocator;
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
 static ALLOCATED_BYTES: AtomicUsize = AtomicUsize::new(0);
+// The same counts split by thread: true on the benchmark's main thread (the
+// tick thread), false on every spawned thread (the prefetch's helpers), so
+// the mask-build work that moved off the tick thread is visible as the gap
+// between the two counters. Read inside the allocator: `alloc` cannot call
+// a helper (the thread-local's own init would allocate, recursing).
+static TICK_ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+static TICK_ALLOCATED_BYTES: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static TICK_THREAD: Cell<bool> = const { Cell::new(false) };
+}
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let tick = TICK_THREAD.get();
         ALLOCATIONS.fetch_add(1, Relaxed);
         ALLOCATED_BYTES.fetch_add(layout.size(), Relaxed);
+        if tick {
+            TICK_ALLOCATIONS.fetch_add(1, Relaxed);
+            TICK_ALLOCATED_BYTES.fetch_add(layout.size(), Relaxed);
+        }
         unsafe { System.alloc(layout) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         ALLOCATED_BYTES.fetch_sub(layout.size(), Relaxed);
+        if TICK_THREAD.get() {
+            TICK_ALLOCATED_BYTES.fetch_sub(layout.size(), Relaxed);
+        }
         unsafe { System.dealloc(ptr, layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         ALLOCATIONS.fetch_add(1, Relaxed);
         ALLOCATED_BYTES.fetch_sub(layout.size(), Relaxed);
         ALLOCATED_BYTES.fetch_add(new_size, Relaxed);
+        if TICK_THREAD.get() {
+            TICK_ALLOCATIONS.fetch_add(1, Relaxed);
+            TICK_ALLOCATED_BYTES.fetch_sub(layout.size(), Relaxed);
+            TICK_ALLOCATED_BYTES.fetch_add(new_size, Relaxed);
+        }
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }
@@ -66,6 +90,13 @@ static ALLOCATOR: CountingAllocator = CountingAllocator;
 
 fn snapshot() -> (usize, usize) {
     (ALLOCATIONS.load(Relaxed), ALLOCATED_BYTES.load(Relaxed))
+}
+/// The tick thread's own allocation counts (helpers excluded).
+fn tick_snapshot() -> (usize, usize) {
+    (
+        TICK_ALLOCATIONS.load(Relaxed),
+        TICK_ALLOCATED_BYTES.load(Relaxed),
+    )
 }
 
 // Synthetic facts: the shapes `masked` and `random_tick_candidate` read.
@@ -345,6 +376,7 @@ impl LevelAccess for Level<'_> {
 }
 
 fn main() {
+    TICK_THREAD.set(true);
     let side: usize = std::env::args()
         .nth(1)
         .and_then(|s| s.parse().ok())
@@ -446,6 +478,76 @@ fn main() {
             .unwrap_or(0.0)
     );
 
+    // C2. The same burst behind `prefetch`: the missing masks build in
+    // scoped helpers (the save-path share_out shape) before the reads, so
+    // the tick thread's own allocation count drops by the mask-build share
+    // and the helpers' builds overlap. Reported with both counters.
+    // C2a isolates the prefetch call itself on a fresh cache: every helper
+    // allocation there is a mask build (the walk's refresh allocations stay
+    // on the tick thread, exactly where they are today).
+    let (a0, b0) = snapshot();
+    let (t0, u0) = tick_snapshot();
+    let start = Instant::now();
+    let (prefetch_only, a1, b1, tick_a, tick_b) = {
+        let mut cache = RandomTickSections::default();
+        let chunks = &level.chunks;
+        cache.prefetch(&ticking, &|key| chunks.get(key), &|id| {
+            candidate(id, &facts)
+        });
+        let (a, b) = snapshot();
+        let (t, u) = tick_snapshot();
+        (start.elapsed(), a - a0, b - b0, t - t0, u - u0)
+    };
+    println!(
+        "prefetch_only chunks={} ns={} allocs={} bytes={} tick_allocs={tick_a} \
+         tick_bytes={tick_b} helper_allocs={} helper_bytes={}",
+        ticking.len(),
+        prefetch_only.as_nanos(),
+        a1,
+        b1,
+        a1 - tick_a,
+        b1 - tick_b
+    );
+    let (a0, b0) = snapshot();
+    let (t0, u0) = tick_snapshot();
+    let start = Instant::now();
+    let (burst_prefetch, a1, b1, tick_a, tick_b) = {
+        let mut cache = RandomTickSections::default();
+        let mut scratch = Vec::new();
+        spans::time("random_ticks", || {
+            {
+                // The chunk lookup borrows `level.chunks` only for the
+                // prefetch call; the draws below need `level` mutably.
+                let chunks = &level.chunks;
+                cache.prefetch(&ticking, &|key| chunks.get(key), &|id| {
+                    candidate(id, &facts)
+                });
+            }
+            for &(x, z) in &ticking {
+                let mut read = None;
+                level.random_ticks_chunk(x, z, &mut ticks, &mut cache, &mut scratch, &mut read);
+            }
+        });
+        let (a, b) = snapshot();
+        let (t, u) = tick_snapshot();
+        (start.elapsed(), a - a0, b - b0, t - t0, u - u0)
+    };
+    let burst_prefetch_spans = spans::take();
+    println!(
+        "burst_prefetch chunks={} ns={} ns_per_chunk={} allocs={} bytes={} \
+         tick_allocs={tick_a} tick_bytes={tick_b} span_ms={:.3}",
+        ticking.len(),
+        burst_prefetch.as_nanos(),
+        burst_prefetch.as_nanos() / ticking.len() as u128,
+        a1,
+        b1,
+        burst_prefetch_spans
+            .iter()
+            .find(|s| s.name == "random_ticks")
+            .map(|s| s.ms)
+            .unwrap_or(0.0)
+    );
+
     // D. Steady state: warm cache, draws only, averaged over 50 ticks.
     let mut cache = RandomTickSections::default();
     let mut scratch = Vec::new();
@@ -515,6 +617,39 @@ fn main() {
         edited.as_nanos() / TICKS as u128,
         (a1 - a0) / TICKS,
         (b1 - b0) / TICKS
+    );
+
+    // D2. Steady state with the prefetch in the path: warm cache, so the
+    // gate holds it below the helper threshold and the walk degenerates to
+    // a pointer compare per chunk — the cost of calling it every tick.
+    let (a0, b0) = snapshot();
+    let (t0, u0) = tick_snapshot();
+    let start = Instant::now();
+    for _ in 0..TICKS {
+        spans::time("random_ticks", || {
+            {
+                let chunks = &level.chunks;
+                cache.prefetch(&ticking, &|key| chunks.get(key), &|id| {
+                    candidate(id, &facts)
+                });
+            }
+            for &(x, z) in &ticking {
+                let mut read = None;
+                level.random_ticks_chunk(x, z, &mut ticks, &mut cache, &mut scratch, &mut read);
+            }
+        });
+    }
+    let steady_prefetch = start.elapsed();
+    let (a1, b1) = snapshot();
+    let (t1, u1) = tick_snapshot();
+    println!(
+        "steady_tick_with_prefetch ticks={TICKS} ns_per_tick={} allocs_per_tick={} \
+         bytes_per_tick={} tick_allocs_per_tick={} tick_bytes_per_tick={}",
+        steady_prefetch.as_nanos() / TICKS as u128,
+        (a1 - a0) / TICKS,
+        (b1 - b0) / TICKS,
+        (t1 - t0) / TICKS,
+        (u1 - u0) / TICKS
     );
 
     println!(

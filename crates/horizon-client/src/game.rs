@@ -4553,6 +4553,19 @@ impl Game<'_> {
         let mut sections = std::mem::take(&mut self.tick_scratch.blocks.sections);
         self.with_level(|b, level, ticks| {
             horizon_client::spans::time("random_ticks", || {
+                // The masks the loop below would build lazily, ahead of the
+                // burst that first needs them (a teleport into fresh chunks
+                // builds dozens on the tick thread otherwise). Below the
+                // batch gate this does nothing; an edit after the build
+                // still makes `masked`'s refresh rebuild, so the draws below
+                // read the same masks they would have built themselves.
+                if !debug {
+                    level.random_tick_sections.prefetch(
+                        ticking,
+                        &|key| level.world.chunks.get(key),
+                        &|id| b.random_tick_candidate(BlockStateId(id)),
+                    );
+                }
                 for (x, z) in ticking.iter().copied().filter(|_| !debug) {
                     let mut read = None;
                     let pos = horizon_core::position::ChunkPos::new(x, z);
