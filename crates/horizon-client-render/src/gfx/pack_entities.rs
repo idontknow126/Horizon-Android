@@ -316,7 +316,8 @@ impl PackEntities {
     pub fn prepare(
         &mut self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        uploads: &mut super::upload::Uploads,
+        encoder: &mut wgpu::CommandEncoder,
         layout: &wgpu::BindGroupLayout,
         entities: &[Vertex],
         spans: &[EntitySpan],
@@ -387,8 +388,13 @@ impl PackEntities {
             self.quads = quads.next_power_of_two();
             self.indices = quad_indices(device, self.quads);
         }
-        queue.write_buffer(&self.vertices, 0, bytemuck::cast_slice(&self.scratch));
-        queue.write_buffer(&self.slots, 0, &self.uniforms);
+        uploads.buffer(
+            encoder,
+            &self.vertices,
+            0,
+            bytemuck::cast_slice(&self.scratch),
+        );
+        uploads.buffer(encoder, &self.slots, 0, &self.uniforms);
     }
 }
 

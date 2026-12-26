@@ -6642,6 +6642,13 @@ impl Renderer {
                 [self.config.width, self.config.height],
                 blur_at..frame.hud.vertices.len() as u32,
             );
+            // The HDR present params ride the same belt, so they are recorded
+            // before the finish below (the draw itself happens after it).
+            if let Some(hdr) = &self.hdr
+                && surface_frame.is_some()
+            {
+                hdr.prepare(&mut self.uploads, &mut encoder, !frame.title);
+            }
             self.uploads.finish(&encoder);
             if has_section_copies {
                 self.section_copy_bytes = 0;
@@ -6652,7 +6659,7 @@ impl Renderer {
                     .present(&self.device, &mut encoder, &f.texture);
             }
             if let (Some(hdr), Some(f)) = (&self.hdr, &surface_frame) {
-                hdr.present(&self.queue, &mut encoder, &f.texture, !frame.title);
+                hdr.present(&mut encoder, &f.texture);
             }
             #[cfg(target_os = "android")]
             if let (Some(scale), Some(frame)) = (&self.frame_scale, &surface_frame) {
@@ -7575,7 +7582,8 @@ impl Renderer {
         {
             post.prepare_entities(
                 &self.device,
-                &self.queue,
+                &mut self.uploads,
+                &mut encoder,
                 frame.entities,
                 frame.entity_spans,
                 &mut self.pack_entity_rest,
@@ -7981,7 +7989,8 @@ impl Renderer {
                 })
                 .prepare(
                     &self.device,
-                    &self.queue,
+                    &mut self.uploads,
+                    &mut encoder,
                     size,
                     &views.primary().projection,
                     [water_mask_quads > 0, cloud_quads > 0],
@@ -8022,9 +8031,13 @@ impl Renderer {
                 .size()
                 .filter(|_| scaled.is_some())
                 .unwrap_or([self.config.width, self.config.height]);
-            native.frame.write(&self.queue, frame, size);
+            native
+                .frame
+                .write(&mut self.uploads, &mut encoder, frame, size);
             native.frame.block_light.update(
                 &self.queue,
+                &mut self.uploads,
+                &mut encoder,
                 frame.camera,
                 &self.light_blocks,
                 self.light_revision,
@@ -9049,6 +9062,11 @@ impl Renderer {
                     .collect(),
                 _ => Vec::new(),
             };
+            // The terrain closure below borrows all of `self`, so the belt is
+            // parked out before it is built (constructing the placeholder
+            // allocates nothing) and returned right after the `run` call.
+            let mut uploads =
+                std::mem::replace(&mut self.uploads, upload::Uploads::new(&self.device));
             let mut terrain =
                 |rp: &mut wgpu::RenderPass<'_>,
                  list: pack_post::TerrainList,
@@ -9136,6 +9154,7 @@ impl Renderer {
             post.run(
                 &self.device,
                 &self.queue,
+                &mut uploads,
                 &mut encoder,
                 color,
                 depth,
@@ -9148,6 +9167,7 @@ impl Renderer {
                 flat_indices,
                 &mut terrain,
             );
+            self.uploads = uploads;
             self.pack_post = Some((dimension, Some(post)));
         } else if let Some((color, depth)) = &scaled
             && native_post
@@ -9167,7 +9187,7 @@ impl Renderer {
             );
         } else if scaled.is_some() {
             self.world_post
-                .finish(&self.queue, &mut encoder, &view_target);
+                .finish(&mut self.uploads, &mut encoder, &view_target);
         }
         if !frame.title {
             let (depth, depth_size) = match &scaled {
@@ -9260,6 +9280,7 @@ impl Renderer {
                 .apply(
                     &self.device,
                     &self.queue,
+                    &mut self.uploads,
                     &mut encoder,
                     &target_texture,
                     &view_target,
@@ -9381,6 +9402,13 @@ impl Renderer {
                 .take()
                 .and_then(|request| self.take_readback(request, &mut encoder, &target_texture))
         });
+        // The HDR present params ride the same belt, so they are recorded
+        // before the finish below (the draw itself happens after it).
+        if let Some(hdr) = &self.hdr
+            && surface_frame.is_some()
+        {
+            hdr.prepare(&mut self.uploads, &mut encoder, !frame.title);
+        }
         self.uploads.finish(&encoder);
         if has_section_copies {
             self.section_copy_bytes = 0;
@@ -9391,7 +9419,7 @@ impl Renderer {
                 .present(&self.device, &mut encoder, &f.texture);
         }
         if let (Some(hdr), Some(f)) = (&self.hdr, &surface_frame) {
-            hdr.present(&self.queue, &mut encoder, &f.texture, !frame.title);
+            hdr.present(&mut encoder, &f.texture);
         }
         #[cfg(target_os = "android")]
         if let (Some(scale), Some(frame)) = (&self.frame_scale, &surface_frame) {

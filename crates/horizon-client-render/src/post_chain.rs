@@ -682,6 +682,8 @@ impl PostEffects {
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        uploads: &mut crate::gfx::upload::Uploads,
+        encoder: &mut wgpu::CommandEncoder,
         id: &str,
     ) -> Result<Option<Chain>, String> {
         let Ok(text) = std::fs::read_to_string(resource_path(&self.root, id)) else {
@@ -711,16 +713,27 @@ impl PostEffects {
         let mut passes = Vec::new();
         for (n, p) in config.passes.iter().enumerate() {
             let output = index(&p.output).ok_or("a target is missing")?;
-            let pass = match self.translated_pass(device, queue, n, p, output, &index, &mut images)
-            {
+            let pass = match self.translated_pass(
+                device,
+                queue,
+                uploads,
+                encoder,
+                n,
+                p,
+                output,
+                &index,
+                &mut images,
+            ) {
                 Ok(pass) => pass,
-                Err(e) => match self.standin_pass(device, queue, n, p, output, &index) {
-                    Ok(pass) => {
-                        log::debug!("post effect {id} pass {n} uses the built-in shaders: {e}");
-                        pass
+                Err(e) => {
+                    match self.standin_pass(device, queue, uploads, encoder, n, p, output, &index) {
+                        Ok(pass) => {
+                            log::debug!("post effect {id} pass {n} uses the built-in shaders: {e}");
+                            pass
+                        }
+                        Err(_) => return Err(e),
                     }
-                    Err(_) => return Err(e),
-                },
+                }
             };
             passes.push(pass);
         }
@@ -740,6 +753,8 @@ impl PostEffects {
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        uploads: &mut crate::gfx::upload::Uploads,
+        encoder: &mut wgpu::CommandEncoder,
         n: usize,
         p: &PassConfig,
         output: usize,
@@ -788,7 +803,7 @@ impl PostEffects {
                         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                         mapped_at_creation: false,
                     });
-                    queue.write_buffer(&buffer, 0, &pack_block(values)?);
+                    uploads.buffer_or_queue(queue, encoder, &buffer, &pack_block(values)?);
                     Block::Custom(buffer)
                 }
             };
@@ -862,6 +877,8 @@ impl PostEffects {
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        uploads: &mut crate::gfx::upload::Uploads,
+        encoder: &mut wgpu::CommandEncoder,
         n: usize,
         p: &PassConfig,
         output: usize,
@@ -904,8 +921,8 @@ impl PostEffects {
             None => Err(format!("pass {n}: the uniform block {name} is missing")),
         };
         let pass = Pass::new(device, vs, fs, inputs, output);
-        queue.write_buffer(&pass.vs_block, 0, &block(vs_block)?);
-        queue.write_buffer(&pass.fs_block, 0, &block(fs_block)?);
+        uploads.buffer_or_queue(queue, encoder, &pass.vs_block, &block(vs_block)?);
+        uploads.buffer_or_queue(queue, encoder, &pass.fs_block, &block(fs_block)?);
         Ok(pass)
     }
 
@@ -1018,6 +1035,7 @@ impl PostEffects {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        uploads: &mut crate::gfx::upload::Uploads,
         encoder: &mut wgpu::CommandEncoder,
         frame: &wgpu::Texture,
         target: &wgpu::TextureView,
@@ -1033,7 +1051,7 @@ impl PostEffects {
                 continue;
             }
             if !self.chains.contains_key(&id) {
-                let loaded = match self.load(device, queue, &id) {
+                let loaded = match self.load(device, queue, uploads, encoder, &id) {
                     Ok(chain) => chain,
                     Err(e) => {
                         log::warn!("Failed to load post effect {id}: {e}");
@@ -1061,15 +1079,17 @@ impl PostEffects {
         }) {
             self.staging = Some(Self::texture(device, format, size));
         }
-        queue.write_buffer(
+        uploads.buffer(
+            encoder,
             &self.globals,
             0,
             &req.globals.bytes(size, req.menu_blur_radius as i32),
         );
         if self.blit.is_none() {
             let pass = Pass::new(device, "vs_quad", "fs_blit", [(0, false); 2], 0);
-            queue.write_buffer(&pass.vs_block, 0, &[0; BLOCK_BYTES]);
-            queue.write_buffer(
+            uploads.buffer(encoder, &pass.vs_block, 0, &[0; BLOCK_BYTES]);
+            uploads.buffer(
+                encoder,
                 &pass.fs_block,
                 0,
                 &[1.0f32; 32].map(f32::to_le_bytes).concat(),
@@ -1092,7 +1112,7 @@ impl PostEffects {
         );
         self.run_pass(
             device,
-            queue,
+            uploads,
             encoder,
             &blit,
             [(&staging.1, size), (&staging.1, size)],
@@ -1105,7 +1125,7 @@ impl PostEffects {
             let mut chain = self.chains.remove(id).flatten().expect("loaded above");
             self.run_chain(
                 device,
-                queue,
+                uploads,
                 encoder,
                 &work.1,
                 &mut chain,
@@ -1119,7 +1139,7 @@ impl PostEffects {
         // The frame, as the chains left it.
         self.run_pass(
             device,
-            queue,
+            uploads,
             encoder,
             &blit,
             [(&work.1, size), (&work.1, size)],
@@ -1136,7 +1156,7 @@ impl PostEffects {
     fn run_chain(
         &mut self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        uploads: &mut crate::gfx::upload::Uploads,
         encoder: &mut wgpu::CommandEncoder,
         main: &wgpu::TextureView,
         chain: &mut Chain,
@@ -1267,7 +1287,7 @@ impl PostEffects {
                     .collect();
                 self.draw_translated(
                     device,
-                    queue,
+                    uploads,
                     encoder,
                     pass,
                     translated,
@@ -1280,7 +1300,7 @@ impl PostEffects {
             let [a, b] = pass.inputs.map(|(t, _)| (view(t), sizes[t]));
             self.run_pass(
                 device,
-                queue,
+                uploads,
                 encoder,
                 pass,
                 [a, b],
@@ -1296,7 +1316,7 @@ impl PostEffects {
     fn draw_translated(
         &self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        uploads: &mut crate::gfx::upload::Uploads,
         encoder: &mut wgpu::CommandEncoder,
         pass: &Pass,
         translated: &Translated,
@@ -1313,7 +1333,8 @@ impl PostEffects {
             .flat_map(|s| s.map(|v| (v as f32).to_le_bytes()))
             .flatten()
             .collect();
-        queue.write_buffer(
+        uploads.buffer(
+            encoder,
             &pass.info,
             0,
             &info[..info.len().min(UNIFORM_BYTES as usize)],
@@ -1374,7 +1395,7 @@ impl PostEffects {
     fn run_pass(
         &mut self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        uploads: &mut crate::gfx::upload::Uploads,
         encoder: &mut wgpu::CommandEncoder,
         pass: &Pass,
         inputs: [(&wgpu::TextureView, [u32; 2]); 2],
@@ -1393,7 +1414,7 @@ impl PostEffects {
             menu_radius,
             0.0,
         ];
-        queue.write_buffer(&pass.info, 0, &info.map(f32::to_le_bytes).concat());
+        uploads.buffer(encoder, &pass.info, 0, &info.map(f32::to_le_bytes).concat());
         self.pipeline(device, (pass.vs, pass.fs), format);
         let Some(pipeline) = self.pipelines.get(&(pass.vs, pass.fs, format)) else {
             return;
@@ -1682,6 +1703,7 @@ mod tests {
         let view = frame.create_view(&Default::default());
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let mut encoder = device.create_command_encoder(&Default::default());
+        let mut uploads = crate::gfx::upload::Uploads::new(device);
         // The frame drawn so far: (0.2, 0.4, 0.6).
         encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: None,
@@ -1704,6 +1726,7 @@ mod tests {
         let ran = effects.apply(
             device,
             queue,
+            &mut uploads,
             &mut encoder,
             &frame,
             &view,
@@ -1831,9 +1854,11 @@ mod tests {
         let view = frame.create_view(&Default::default());
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let mut encoder = device.create_command_encoder(&Default::default());
+        let mut uploads = crate::gfx::upload::Uploads::new(device);
         assert!(effects.apply(
             device,
             queue,
+            &mut uploads,
             &mut encoder,
             &frame,
             &view,
@@ -2009,17 +2034,28 @@ mod tests {
         }
         let mut effects = PostEffects::new(&device);
         effects.use_root(&root);
+        let mut uploads = crate::gfx::upload::Uploads::new(&device);
+        let mut encoder = device.create_command_encoder(&Default::default());
         for name in ["blur", "creeper", "invert", "spider"] {
             let id = format!("minecraft:{name}");
             assert!(
-                effects.load(&device, &queue, &id).unwrap().is_some(),
+                effects
+                    .load(&device, &queue, &mut uploads, &mut encoder, &id)
+                    .unwrap()
+                    .is_some(),
                 "{id}"
             );
         }
         // entity_outline needs targets and shaders the world pass has of its own.
         assert!(
             effects
-                .load(&device, &queue, "minecraft:entity_outline")
+                .load(
+                    &device,
+                    &queue,
+                    &mut uploads,
+                    &mut encoder,
+                    "minecraft:entity_outline"
+                )
                 .is_err()
         );
     }

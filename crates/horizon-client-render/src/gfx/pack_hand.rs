@@ -121,7 +121,8 @@ impl PackHand {
     pub fn prepare(
         &mut self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        uploads: &mut super::upload::Uploads,
+        encoder: &mut wgpu::CommandEncoder,
         hand: &[Vertex],
         projection: Mat4,
     ) {
@@ -135,9 +136,9 @@ impl PackHand {
                 Self::vertex_buffer(device, &self.layout, &self.uniform, self.capacity);
             self.indices = super::pack_entities::quad_indices(device, self.capacity);
         }
-        queue.write_buffer(&self.vertices, 0, bytemuck::cast_slice(hand));
+        uploads.buffer(encoder, &self.vertices, 0, bytemuck::cast_slice(hand));
         let matrices = [projection, projection.inverse()].map(|m| m.to_cols_array());
-        queue.write_buffer(&self.uniform, 0, bytemuck::cast_slice(&matrices));
+        uploads.buffer(encoder, &self.uniform, 0, bytemuck::cast_slice(&matrices));
     }
 
     pub fn vertices(&self) -> wgpu::BufferSlice<'_> {

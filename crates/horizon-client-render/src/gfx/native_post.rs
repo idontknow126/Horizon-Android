@@ -494,7 +494,13 @@ impl NativeFrame {
     }
 
     /// Writes this frame's inputs, for a world of `size`.
-    pub fn write(&mut self, queue: &wgpu::Queue, frame: &Frame, size: [u32; 2]) {
+    pub fn write(
+        &mut self,
+        uploads: &mut super::upload::Uploads,
+        encoder: &mut wgpu::CommandEncoder,
+        frame: &Frame,
+        size: [u32; 2],
+    ) {
         let seconds = self.start.elapsed().as_secs_f32() % 3600.0;
         let now = std::time::Instant::now();
         let since = self.wetness.1.map_or(0.0, |t| (now - t).as_secs_f32());
@@ -545,7 +551,7 @@ impl NativeFrame {
         inputs.in_water = water;
         inputs.in_lava = lava;
         self.frames = self.frames.wrapping_add(1);
-        queue.write_buffer(&self.buffer, 0, bytemuck::bytes_of(&inputs));
+        uploads.buffer(encoder, &self.buffer, 0, bytemuck::bytes_of(&inputs));
     }
 
     /// Takes the post stage's pending history reset. It stays pending if post rendering is
