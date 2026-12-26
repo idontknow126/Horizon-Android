@@ -42,6 +42,8 @@ mod document_provider;
 mod document_store;
 #[path = "android/documents.rs"]
 mod documents;
+#[path = "android/engine_data.rs"]
+mod engine_data;
 #[path = "android/exit_reports.rs"]
 mod exit_reports;
 #[path = "android/gallery.rs"]
@@ -260,16 +262,11 @@ fn android_main(app: AndroidApp) {
     exit_reports::install(&home);
     let _ = std::fs::remove_file(home.join("android-error.txt"));
     if let Some(mut data) = engine_data {
-        let copied = (|| -> std::io::Result<()> {
-            let mut file = std::fs::File::create(home.join("engine-data.partial"))?;
-            std::io::copy(&mut data, &mut file)?;
-            drop(file);
-            std::fs::rename(
-                home.join("engine-data.partial"),
-                home.join("engine-data.zip"),
-            )
-        })();
-        if let Err(error) = copied {
+        let version_code = engine_data::version_code();
+        if version_code.is_none() {
+            log::warn!("Cannot read the APK versionCode; engine data copies unconditionally");
+        }
+        if let Err(error) = engine_data::unpack(&mut data, &home, version_code) {
             log::error!("Cannot unpack engine data: {error}");
         }
     }
