@@ -444,7 +444,7 @@ impl Post {
     /// Draw the scaled world onto `screen`, through TAA when this frame's `jitter` had it on.
     pub fn finish(
         &self,
-        queue: &wgpu::Queue,
+        uploads: &mut super::upload::Uploads,
         encoder: &mut wgpu::CommandEncoder,
         screen: &wgpu::TextureView,
     ) {
@@ -458,7 +458,12 @@ impl Post {
             return;
         };
         let i = (self.taa_frame % 2) as usize;
-        queue.write_buffer(&res.uniform, 0, bytemuck::bytes_of(&self.taa_this_frame));
+        uploads.buffer(
+            encoder,
+            &res.uniform,
+            0,
+            bytemuck::bytes_of(&self.taa_this_frame),
+        );
         let attachments = [Some(wgpu::RenderPassColorAttachment {
             view: &taa.history[i],
             resolve_target: None,

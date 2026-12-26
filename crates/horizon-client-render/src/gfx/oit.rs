@@ -521,13 +521,19 @@ impl Oit {
     pub fn prepare(
         &mut self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        uploads: &mut super::upload::Uploads,
+        encoder: &mut wgpu::CommandEncoder,
         size: [u32; 2],
         projection: &Mat4,
         wants: [bool; 2],
     ) {
         let [a, b] = projection_terms(projection);
-        queue.write_buffer(&self.uniform, 0, bytemuck::cast_slice(&[a, b, 0.0, 0.0]));
+        uploads.buffer(
+            encoder,
+            &self.uniform,
+            0,
+            bytemuck::cast_slice(&[a, b, 0.0, 0.0]),
+        );
         let [mask, clouds] = wants;
         if let Some(t) = self.targets.as_mut().filter(|t| t.size == size) {
             if mask && t.terrain_depth.is_none() {

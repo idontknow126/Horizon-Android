@@ -121,6 +121,25 @@ impl Uploads {
     pub fn finish(&mut self, encoder: &wgpu::CommandEncoder) {
         self.belt.finish_and_recall_on_submit(encoder);
     }
+    /// A belt write for pack-supplied uniform blocks: a block that is not a
+    /// 4-byte multiple (a malformed pack) degrades to `Queue::write_buffer`
+    /// instead of tripping the belt's alignment assert.
+    pub fn buffer_or_queue(
+        &mut self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::Buffer,
+        bytes: &[u8],
+    ) {
+        if bytes
+            .len()
+            .is_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT as usize)
+        {
+            self.buffer(encoder, target, 0, bytes);
+        } else {
+            queue.write_buffer(target, 0, bytes);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -365,5 +384,116 @@ mod tests {
             );
             readback.unmap();
         }
+    }
+
+    /// PR-B's entity-batch shape: the vertex scratch grows a little every
+    /// frame (quads appear) while the per-draw slot uniforms ride along in
+    /// the same frame's belt; every frame's bytes land whole.
+    #[test]
+    fn growing_entity_batch_and_slot_uploads_land_whole() {
+        let Some((device, queue)) = device() else {
+            eprintln!("no GPU adapter: skipped");
+            return;
+        };
+        const VERTEX: usize = 44;
+        const SIZE: u64 = 1 << 20;
+        let target = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: SIZE,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: SIZE,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut uploads = Uploads::new(&device);
+        let mut expected = vec![0u8; SIZE as usize];
+        for frame in 0..8u8 {
+            let mut encoder = device.create_command_encoder(&Default::default());
+            // A few quads more every frame: 44 bytes a vertex, 4 a quad.
+            let len = usize::from(16 + 5 * frame) * 4 * VERTEX;
+            let bytes: Vec<u8> = (0..len)
+                .map(|i| (i as u8).wrapping_add(frame.wrapping_mul(37)))
+                .collect();
+            uploads.buffer(&mut encoder, &target, 0, &bytes);
+            expected[..len].copy_from_slice(&bytes);
+            // The per-draw slot uniforms, further down the same target.
+            let slots = [frame; 64];
+            uploads.buffer(&mut encoder, &target, SIZE / 2, &slots);
+            expected[SIZE as usize / 2..SIZE as usize / 2 + 64].copy_from_slice(&slots);
+            encoder.copy_buffer_to_buffer(&target, 0, &readback, 0, SIZE);
+            uploads.finish(&encoder);
+            queue.submit([encoder.finish()]);
+            readback
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, |r| r.unwrap());
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            assert_eq!(
+                *readback.slice(..).get_mapped_range().unwrap(),
+                expected[..],
+                "frame {frame}"
+            );
+            readback.unmap();
+        }
+        // Every write stays under the chunk, so the belt reuses its chunk
+        // buffers instead of keeping one per frame (#2826's shape).
+        let kept = kept_buffers(&device, &mut uploads);
+        assert!(kept <= 2, "the belt kept {kept} buffers over 8 frames");
+    }
+
+    /// A pack-supplied block that is not a 4-byte multiple (a malformed
+    /// pack) degrades to `Queue::write_buffer` instead of tripping the
+    /// belt's alignment assert. wgpu rejects the misaligned queue write with
+    /// a validation error — the same behavior the old direct queue write had
+    /// — instead of the belt's Rust panic.
+    #[test]
+    fn misaligned_pack_block_falls_back_to_the_queue() {
+        let Some((device, queue)) = device() else {
+            eprintln!("no GPU adapter: skipped");
+            return;
+        };
+        let target = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 256,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 256,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut uploads = Uploads::new(&device);
+        let mut expected = [0u8; 256];
+        let mut encoder = device.create_command_encoder(&Default::default());
+        // A well-formed 128-byte block rides the belt.
+        let aligned: Vec<u8> = (0..128u8).collect();
+        uploads.buffer_or_queue(&queue, &mut encoder, &target, &aligned);
+        expected[..128].copy_from_slice(&aligned);
+        // A malformed pack's 2-byte block goes through the queue, as before:
+        // wgpu rejects it with a validation error and drops it, rather than
+        // the belt's alignment assert panicking.
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        uploads.buffer_or_queue(&queue, &mut encoder, &target, &[7, 9]);
+        assert!(
+            pollster::block_on(scope.pop()).is_some(),
+            "the misaligned queue write must be rejected by validation, as a direct queue write was"
+        );
+        encoder.copy_buffer_to_buffer(&target, 0, &readback, 0, 256);
+        uploads.finish(&encoder);
+        queue.submit([encoder.finish()]);
+        readback
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, |r| r.unwrap());
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        assert_eq!(
+            *readback.slice(..).get_mapped_range().unwrap(),
+            expected[..]
+        );
+        readback.unmap();
     }
 }

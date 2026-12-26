@@ -2832,6 +2832,7 @@ impl PackPost {
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        uploads: &mut super::upload::Uploads,
         encoder: &mut wgpu::CommandEncoder,
         pass: &mut Pass,
         out: [u32; 2],
@@ -2871,7 +2872,9 @@ impl PackPost {
             }
         }
         if !pass.block.is_empty() {
-            queue.write_buffer(&pass.ubo, 0, &pass.block);
+            // A malformed pack's block (not a 4-byte multiple) degrades to
+            // today's queue write instead of tripping the belt's assert.
+            uploads.buffer_or_queue(queue, encoder, &pass.ubo, &pass.block);
         }
         let targets = self.targets.as_ref().expect("resized");
         let shadow = self.shadow_targets.as_ref();
@@ -3017,6 +3020,7 @@ impl PackPost {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        uploads: &mut super::upload::Uploads,
         encoder: &mut wgpu::CommandEncoder,
         pass: &mut Pass,
         size: [u32; 2],
@@ -3038,7 +3042,7 @@ impl PackPost {
         for image in (0..self.images.len()).filter(|k| pass.snapshots & 1 << k != 0) {
             pack_images::snapshot(encoder, &self.images[image]);
         }
-        let group = self.bind(device, queue, encoder, pass, size);
+        let group = self.bind(device, queue, uploads, encoder, pass, size);
         let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some(&pass.name),
             timestamp_writes: None,
@@ -3109,6 +3113,7 @@ impl PackPost {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        uploads: &mut super::upload::Uploads,
         encoder: &mut wgpu::CommandEncoder,
         size: [u32; 2],
         list: TerrainList,
@@ -3131,7 +3136,7 @@ impl PackPost {
             }
             self.mips_valid |= stale;
         }
-        let group = self.bind(device, queue, encoder, &mut pass, size);
+        let group = self.bind(device, queue, uploads, encoder, &mut pass, size);
         {
             let mut rp = self.begin(encoder, &pass);
             rp.set_pipeline(pass.render());
@@ -3188,6 +3193,7 @@ impl PackPost {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        uploads: &mut super::upload::Uploads,
         encoder: &mut wgpu::CommandEncoder,
         size: [u32; 2],
         frame: &super::Frame,
@@ -3195,13 +3201,16 @@ impl PackPost {
         let Some(mut sky) = self.sky.take() else {
             return;
         };
-        let parts = sky
-            .geometry
-            .prepare(queue, frame, self.uniforms.shadow.sun_path_rotation);
+        let parts = sky.geometry.prepare(
+            uploads,
+            encoder,
+            frame,
+            self.uniforms.shadow.sun_path_rotation,
+        );
         let mut groups = [None, None];
         for (i, pass) in [&mut sky.basic, &mut sky.textured].into_iter().enumerate() {
             if let Some(pass) = pass {
-                groups[i] = Some(self.bind(device, queue, encoder, pass, size));
+                groups[i] = Some(self.bind(device, queue, uploads, encoder, pass, size));
                 self.mips_valid &= !pass.written;
             }
         }
@@ -3244,6 +3253,7 @@ impl PackPost {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        uploads: &mut super::upload::Uploads,
         encoder: &mut wgpu::CommandEncoder,
         size: [u32; 2],
         late: bool,
@@ -3264,7 +3274,7 @@ impl PackPost {
             if draws.peek().is_none() {
                 continue;
             }
-            let group = self.bind(device, queue, encoder, pass, size);
+            let group = self.bind(device, queue, uploads, encoder, pass, size);
             {
                 let mut rp = self.begin(encoder, pass);
                 rp.set_pipeline(pass.render());
@@ -3296,6 +3306,7 @@ impl PackPost {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        uploads: &mut super::upload::Uploads,
         encoder: &mut wgpu::CommandEncoder,
         size: [u32; 2],
     ) {
@@ -3313,7 +3324,7 @@ impl PackPost {
             if draws.peek().is_none() {
                 continue;
             }
-            let group = self.bind(device, queue, encoder, pass, size);
+            let group = self.bind(device, queue, uploads, encoder, pass, size);
             let mut rp = self.begin(encoder, pass);
             rp.set_pipeline(pass.render());
             rp.set_bind_group(0, &group, &[]);
@@ -3340,7 +3351,8 @@ impl PackPost {
     pub fn prepare_entities(
         &mut self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        uploads: &mut super::upload::Uploads,
+        encoder: &mut wgpu::CommandEncoder,
         entities: &[super::Vertex],
         spans: &[super::pack_draw::EntitySpan],
         rest: &mut Vec<super::Vertex>,
@@ -3354,7 +3366,8 @@ impl PackPost {
         let drawn = e.passes.each_ref().map(Option::is_some);
         e.geometry.prepare(
             device,
-            queue,
+            uploads,
+            encoder,
             &self.draws.layout,
             entities,
             spans,
@@ -3391,18 +3404,27 @@ impl PackPost {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        uploads: &mut super::upload::Uploads,
         encoder: &mut wgpu::CommandEncoder,
         size: [u32; 2],
         frame: &super::Frame,
         terrain: &mut TerrainDraw<'_>,
     ) {
         if super::sky_visible(frame) {
-            self.draw_sky(device, queue, encoder, size, frame);
+            self.draw_sky(device, queue, uploads, encoder, size, frame);
         }
-        self.draw_terrain(device, queue, encoder, size, TerrainList::Solid, terrain);
-        self.draw_entities(device, queue, encoder, size, false);
-        self.draw_clouds(device, queue, encoder, size);
-        self.draw_hand(device, queue, encoder, size, frame);
+        self.draw_terrain(
+            device,
+            queue,
+            uploads,
+            encoder,
+            size,
+            TerrainList::Solid,
+            terrain,
+        );
+        self.draw_entities(device, queue, uploads, encoder, size, false);
+        self.draw_clouds(device, queue, uploads, encoder, size);
+        self.draw_hand(device, queue, uploads, encoder, size, frame);
     }
 
     /// The first-person hand and held items, with `gbuffers_hand` at the hand's projection.
@@ -3410,6 +3432,7 @@ impl PackPost {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        uploads: &mut super::upload::Uploads,
         encoder: &mut wgpu::CommandEncoder,
         size: [u32; 2],
         frame: &super::Frame,
@@ -3425,9 +3448,9 @@ impl PackPost {
             size[0] as f32 / size[1].max(1) as f32,
             frame.depth_far,
         ) * unspin;
-        geometry.prepare(device, queue, frame.hand, projection);
+        geometry.prepare(device, uploads, encoder, frame.hand, projection);
         if geometry.quads > 0 {
-            let group = self.bind(device, queue, encoder, &mut pass, size);
+            let group = self.bind(device, queue, uploads, encoder, &mut pass, size);
             {
                 let mut rp = self.begin(encoder, &pass);
                 rp.set_pipeline(pass.render());
@@ -3461,13 +3484,14 @@ impl PackPost {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        uploads: &mut super::upload::Uploads,
         encoder: &mut wgpu::CommandEncoder,
         size: [u32; 2],
     ) {
         let (Some(mut pass), Some(clouds)) = (self.clouds.take(), self.cloud_draw.take()) else {
             return;
         };
-        let group = self.bind(device, queue, encoder, &mut pass, size);
+        let group = self.bind(device, queue, uploads, encoder, &mut pass, size);
         {
             let mut rp = self.begin(encoder, &pass);
             rp.set_pipeline(pass.render());
@@ -3504,6 +3528,7 @@ impl PackPost {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        uploads: &mut super::upload::Uploads,
         encoder: &mut wgpu::CommandEncoder,
         size: [u32; 2],
         terrain: &mut TerrainDraw<'_>,
@@ -3520,13 +3545,14 @@ impl PackPost {
         self.draw_terrain(
             device,
             queue,
+            uploads,
             encoder,
             size,
             TerrainList::Translucent,
             terrain,
         );
-        self.draw_entities(device, queue, encoder, size, true);
-        self.draw_weather(device, queue, encoder, size);
+        self.draw_entities(device, queue, uploads, encoder, size, true);
+        self.draw_weather(device, queue, uploads, encoder, size);
     }
 
     /// The rain, then the snow, `set_weather` gave for this frame, with `gbuffers_weather`.
@@ -3534,6 +3560,7 @@ impl PackPost {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        uploads: &mut super::upload::Uploads,
         encoder: &mut wgpu::CommandEncoder,
         size: [u32; 2],
     ) {
@@ -3552,7 +3579,7 @@ impl PackPost {
             if quads.is_empty() {
                 continue;
             }
-            let group = self.bind(device, queue, encoder, pass, size);
+            let group = self.bind(device, queue, uploads, encoder, pass, size);
             {
                 let mut rp = self.begin(encoder, pass);
                 rp.set_pipeline(pass.render());
@@ -3883,6 +3910,7 @@ impl PackPost {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        uploads: &mut super::upload::Uploads,
         encoder: &mut wgpu::CommandEncoder,
         terrain: &mut TerrainDraw<'_>,
         frame: &super::Frame,
@@ -3890,7 +3918,7 @@ impl PackPost {
         // Opt-in on PC (`horizon-graphics.txt` shadowCache), automatic on Android for mobile GPU frame pacing.
         if !frame.shadow_cache && !cfg!(target_os = "android") {
             self.shadow_cache = ShadowCache::default();
-            self.draw_shadow_pass(device, queue, encoder, terrain);
+            self.draw_shadow_pass(device, queue, uploads, encoder, terrain);
             return;
         }
 
@@ -3916,7 +3944,7 @@ impl PackPost {
             // `shadowcomp` left current).
             return;
         }
-        self.draw_shadow_pass(device, queue, encoder, terrain);
+        self.draw_shadow_pass(device, queue, uploads, encoder, terrain);
         self.shadow_cache.key = self.shadow_targets.is_some().then_some(cache_key);
     }
 
@@ -3925,6 +3953,7 @@ impl PackPost {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        uploads: &mut super::upload::Uploads,
         encoder: &mut wgpu::CommandEncoder,
         terrain: &mut TerrainDraw<'_>,
     ) {
@@ -3936,18 +3965,20 @@ impl PackPost {
         self.draw_terrain(
             device,
             queue,
+            uploads,
             encoder,
             size,
             TerrainList::ShadowSolid,
             terrain,
         );
-        self.draw_shadow_entities(device, queue, encoder, size);
+        self.draw_shadow_entities(device, queue, uploads, encoder, size);
         let t = self.shadow_targets.as_mut().expect("shadow pass");
         t.clear_rest(encoder);
         t.copy_depth1(encoder);
         self.draw_terrain(
             device,
             queue,
+            uploads,
             encoder,
             size,
             TerrainList::ShadowTranslucent,
@@ -3957,14 +3988,14 @@ impl PackPost {
         for pass in &mut comp {
             let mut compute = std::mem::take(&mut pass.compute);
             for c in &mut compute {
-                self.dispatch(device, queue, encoder, c, size);
+                self.dispatch(device, queue, uploads, encoder, c, size);
             }
             pass.compute = compute;
             if matches!(pass.pipeline, Pipeline::Compute { .. }) {
-                self.dispatch(device, queue, encoder, pass, size);
+                self.dispatch(device, queue, uploads, encoder, pass, size);
                 continue;
             }
-            let group = self.bind(device, queue, encoder, pass, size);
+            let group = self.bind(device, queue, uploads, encoder, pass, size);
             let t = self.shadow_targets.as_ref().expect("shadow pass");
             let mut attachments: Vec<Option<wgpu::RenderPassColorAttachment>> = Vec::new();
             for &(location, buffer) in &pass.writes {
@@ -4121,6 +4152,7 @@ impl PackPost {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        uploads: &mut super::upload::Uploads,
         encoder: &mut wgpu::CommandEncoder,
         world: &wgpu::TextureView,
         world_depth: &wgpu::TextureView,
@@ -4186,7 +4218,7 @@ impl PackPost {
             self.gpu.clear,
             &mut self.zeros,
         );
-        self.run_shadow(device, queue, encoder, terrain, frame);
+        self.run_shadow(device, queue, uploads, encoder, terrain, frame);
         if let Some(targets) = &mut self.targets
             && !targets.cleared
         {
@@ -4371,11 +4403,11 @@ impl PackPost {
         for pass in &mut passes {
             if !terrain_drawn && pass.group != Group::Prepare {
                 terrain_drawn = true;
-                self.draw_opaque(device, queue, encoder, size, frame, terrain);
+                self.draw_opaque(device, queue, uploads, encoder, size, frame, terrain);
             }
             if !water_drawn && matches!(pass.group, Group::Composite | Group::Final) {
                 water_drawn = true;
-                self.draw_translucent(device, queue, encoder, size, terrain);
+                self.draw_translucent(device, queue, uploads, encoder, size, terrain);
             }
             if pass.group == Group::Deferred && !seen.0 {
                 seen.0 = true;
@@ -4387,11 +4419,11 @@ impl PackPost {
             }
             let mut compute = std::mem::take(&mut pass.compute);
             for c in &mut compute {
-                self.dispatch(device, queue, encoder, c, size);
+                self.dispatch(device, queue, uploads, encoder, c, size);
             }
             pass.compute = compute;
             if matches!(pass.pipeline, Pipeline::Compute { .. }) {
-                self.dispatch(device, queue, encoder, pass, size);
+                self.dispatch(device, queue, uploads, encoder, pass, size);
                 continue;
             }
             let stale = pass.mipmaps & self.mipped & !self.mips_valid;
@@ -4412,7 +4444,7 @@ impl PackPost {
                 Some(&(_, b)) => self.targets.as_ref().map_or(size, |t| t.sizes[b]),
                 None => size,
             };
-            let group = self.bind(device, queue, encoder, pass, out);
+            let group = self.bind(device, queue, uploads, encoder, pass, out);
             let targets = self.targets.as_ref().expect("resized");
             let view = |i: usize| {
                 targets.color[i]
@@ -4489,10 +4521,10 @@ impl PackPost {
         }
         self.passes = passes;
         if !terrain_drawn {
-            self.draw_opaque(device, queue, encoder, size, frame, terrain);
+            self.draw_opaque(device, queue, uploads, encoder, size, frame, terrain);
         }
         if !water_drawn {
-            self.draw_translucent(device, queue, encoder, size, terrain);
+            self.draw_translucent(device, queue, uploads, encoder, size, terrain);
         }
         let targets = self.targets.as_ref().expect("resized");
         let view = |m: u16, i: usize, alt: bool| {

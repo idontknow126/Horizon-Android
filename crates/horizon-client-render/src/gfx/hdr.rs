@@ -427,22 +427,31 @@ impl Hdr {
         pass.draw(0..3, 0..1);
     }
 
-    /// Writes the finished frame to the swapchain image `target`.
-    pub fn present(
+    /// Records the present params into the frame's staging belt. Called before
+    /// `Uploads::finish`, which runs earlier in the frame than the present draw
+    /// below; the params depend only on `self`'s state, so the hoist is safe.
+    pub fn prepare(
         &self,
-        queue: &wgpu::Queue,
+        uploads: &mut super::upload::Uploads,
         encoder: &mut wgpu::CommandEncoder,
-        target: &wgpu::Texture,
         world: bool,
     ) {
-        let Some(t) = &self.targets else {
+        if self.targets.is_none() {
             return;
-        };
-        queue.write_buffer(
+        }
+        uploads.buffer(
+            encoder,
             &self.params,
             0,
             bytemuck::cast_slice(&self.params(world, self.output == Output::Pq)),
         );
+    }
+
+    /// Writes the finished frame to the swapchain image `target`.
+    pub fn present(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::Texture) {
+        let Some(t) = &self.targets else {
+            return;
+        };
         Self::draw_output(encoder, &self.pipeline, &t.group, target, true);
     }
 
@@ -611,7 +620,7 @@ fn logo_mask(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
 
 #[cfg(test)]
 mod tests {
-    use super::{Output, pick};
+    use super::{Hdr, Output, pick};
     use wgpu::{SurfaceColorSpaces as S, TextureFormat as F};
 
     #[test]
@@ -659,5 +668,53 @@ mod tests {
         assert_eq!(pick(&scrgb, None), Some(Output::ScRgb));
         assert_eq!(pick(&scrgb, Some("pq")), None);
         assert_eq!(pick(&caps(&[(F::Bgra8UnormSrgb, S::SRGB)]), None), None);
+    }
+
+    /// The present params are recorded into the frame's belt *before* the
+    /// finish (`Uploads::finish`), and the draw itself happens after it: the
+    /// params upload is hoisted, the present output is untouched.
+    #[test]
+    fn present_params_are_recorded_before_the_belt_finish() {
+        let Some((device, queue)) = (|| {
+            let instance =
+                wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+            let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
+            pollster::block_on(adapter.request_device(&Default::default())).ok()
+        })() else {
+            eprintln!("no GPU adapter: skipped");
+            return;
+        };
+        let mut hdr = Hdr::new(&device, &queue, F::Bgra8Unorm, Output::Pq);
+        hdr.frame(&device, [8, 4]);
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 8,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: Output::Pq.format(),
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let mut uploads = crate::gfx::upload::Uploads::new(&device);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        // The params (96 bytes) are recorded into the belt ahead of the finish.
+        hdr.prepare(&mut uploads, &mut encoder, true);
+        uploads.finish(&encoder);
+        queue.submit([encoder.finish()]);
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        // Then the present draw, after the finish, with no validation errors.
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        hdr.present(&mut encoder, &target);
+        queue.submit([encoder.finish()]);
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        if let Some(error) = pollster::block_on(scope.pop()) {
+            panic!("{error}");
+        }
     }
 }
