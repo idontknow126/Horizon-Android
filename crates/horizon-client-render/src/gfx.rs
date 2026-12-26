@@ -817,6 +817,13 @@ pub struct Renderer {
     entity_bindings: wgpu::BindGroupLayout,
     /// The entity resources with the hand's projection (`hand_globals`).
     hand_group: wgpu::BindGroup,
+    /// The cached bind group of shader-pack geometry stages, binding the flat
+    /// draws' index buffer: its contents only change when `Flat.indices` is
+    /// recreated (`Flat::indices_generation`) or the pack is reinstalled, so
+    /// `draw_frame` caches it instead of rebuilding it per terrain list per
+    /// frame. (`RefCell` because `draw_frame`'s terrain closure only borrows
+    /// `self` shared.)
+    pack_geometry_group: std::cell::RefCell<Option<(u64, wgpu::BindGroup)>>,
     hand_globals: wgpu::Buffer,
     entity_buffer: wgpu::Buffer,
     entity_capacity: u64,
@@ -4224,6 +4231,7 @@ impl Renderer {
             entity_group,
             entity_bindings,
             hand_group,
+            pack_geometry_group: Default::default(),
             hand_globals,
             entity_buffer,
             entity_capacity,
@@ -5996,6 +6004,8 @@ impl Renderer {
         if self.pack_post.as_ref().is_some_and(|p| p.1.is_some()) {
             self.native = None;
         }
+        // A (re)installed pack brings new geometry-stage layouts.
+        self.pack_geometry_group.borrow_mut().take();
         self.invalidate_menu_blur();
         report
     }
@@ -6011,6 +6021,7 @@ impl Renderer {
         self.pack_post = None;
         self.native = None;
         self.pack_atlas = None;
+        self.pack_geometry_group.borrow_mut().take();
         self.invalidate_menu_blur();
     }
     /// Runs the sky, material and post stages of one of Horizon's own shader packs from now
@@ -9064,17 +9075,33 @@ impl Renderer {
                             match geometry {
                                 Some((instances, group_slot, layout)) => {
                                     if group_slot != 3 {
-                                        let indices = self.device.create_bind_group(
-                                            &wgpu::BindGroupDescriptor {
-                                                label: Some("Shader pack geometry indices"),
-                                                layout,
-                                                entries: &[wgpu::BindGroupEntry {
-                                                    binding: 0,
-                                                    resource: flat.indices.as_entire_binding(),
-                                                }],
-                                            },
-                                        );
-                                        rp.set_bind_group(group_slot, &indices, &[]);
+                                        // The stage reads the flat draws' index
+                                        // buffer: cache the group by the
+                                        // buffer's generation (pack reloads
+                                        // drop the cache) instead of rebuilding
+                                        // it per terrain list per frame.
+                                        let mut cached =
+                                            self.pack_geometry_group.borrow_mut();
+                                        if cached
+                                            .as_ref()
+                                            .is_none_or(|(generation, _)| {
+                                                *generation != flat.indices_generation
+                                            })
+                                        {
+                                            let group = self.device.create_bind_group(
+                                                &wgpu::BindGroupDescriptor {
+                                                    label: Some("Shader pack geometry indices"),
+                                                    layout,
+                                                    entries: &[wgpu::BindGroupEntry {
+                                                        binding: 0,
+                                                        resource: flat.indices.as_entire_binding(),
+                                                    }],
+                                                },
+                                            );
+                                            *cached = Some((flat.indices_generation, group));
+                                        }
+                                        let indices = cached.as_ref().unwrap();
+                                        rp.set_bind_group(group_slot, &indices.1, &[]);
                                     }
                                     let vertices = |p| self.arena.buffer(p);
                                     flat.draw_geometry(rp, calls, vertices, page, instances);

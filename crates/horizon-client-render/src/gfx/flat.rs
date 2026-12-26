@@ -89,6 +89,9 @@ pub struct Flat {
     /// The frame's index list.
     pub indices: wgpu::Buffer,
     index_capacity: u64,
+    /// Bumped when `indices` is recreated, so shader packs' cached geometry
+    /// bind groups (on `Gfx`) can tell theirs are stale.
+    pub(super) indices_generation: u64,
     ranges: wgpu::Buffer,
     range_capacity: u64,
     range_data: Vec<Range>,
@@ -424,6 +427,7 @@ impl Flat {
                 wgpu::BufferUsages::INDEX | storage_usage,
             ),
             index_capacity: 4,
+            indices_generation: 0,
             ranges: buffer(device, "Flat section ranges", 16, storage_usage),
             range_capacity: 1,
             range_data: Vec::new(),
@@ -599,6 +603,7 @@ impl Flat {
                 self.index_capacity * 4,
                 wgpu::BufferUsages::INDEX | wgpu::BufferUsages::STORAGE,
             );
+            self.indices_generation += 1;
         }
         uploads.buffer(
             encoder,
