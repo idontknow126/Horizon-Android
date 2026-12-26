@@ -1152,6 +1152,12 @@ impl Game<'_> {
                 horizon_client::mobs::apply_mob_pushes(m, &mut pushes);
             }
             level_random = random_scratch;
+            // The snapshot and its index go back with their capacity kept:
+            // the next tick clears and refills them instead of allocating
+            // both again. Nothing reads them past this tick, so only the
+            // buffers are reused, never their contents.
+            scratch.snapshot = snapshot;
+            scratch.index = index;
         }
         self.world.random = level_random;
         if let Some(host) = self.lan.as_mut()
