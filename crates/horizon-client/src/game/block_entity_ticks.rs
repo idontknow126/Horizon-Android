@@ -35,8 +35,8 @@ impl Game<'_> {
             self.forget_gone_hoppers();
         }
         let ticking = self.block_ticking_area();
-        let mut spawners = Vec::new();
-        let mut trial_spawners = Vec::new();
+        let mut spawners = std::mem::take(&mut self.tick_scratch.blocks.spawners);
+        let mut trial_spawners = std::mem::take(&mut self.tick_scratch.blocks.trial_spawners);
         self.item_columns = Some(Default::default());
         for slot in self.world.block_entity_tickers().iter().copied() {
             let pos = slot.0;
@@ -89,10 +89,12 @@ impl Game<'_> {
         // window; a dedicated or integrated server has none.
         if self.options.dedicated.is_none() {
             self.client_tick_spawners(&spawners);
-            for key in trial_spawners {
+            for &key in &trial_spawners {
                 self.client_tick_trial_spawner(key);
             }
         }
+        self.tick_scratch.blocks.spawners = spawners;
+        self.tick_scratch.blocks.trial_spawners = trial_spawners;
         // `ShulkerBoxBlockEntity.tick`: the lids of the boxes this level
         // animates. Their grown collision shape reaches the collision queries
         // through `World::shulkers`, and an opening lid pushes what it runs
@@ -110,10 +112,12 @@ impl Game<'_> {
     /// there from the start.
     fn tick_shulkers(&mut self) -> Vec<super::piston_push::ShulkerPush> {
         let ticking = self.block_ticking_area();
+        // `pushes` is returned to `push_shulker_entities` by value, so it has
+        // no scratch to return to; the other two are reused every tick.
         let mut pushes = Vec::new();
-        let mut gone = Vec::new();
-        let positions: Vec<[i32; 3]> = self.be_anims.shulkers.keys().copied().collect();
-        for pos in positions {
+        let mut gone = std::mem::take(&mut self.tick_scratch.blocks.shulker_gone);
+        let positions = std::mem::take(&mut self.tick_scratch.blocks.shulker_positions);
+        for &pos in &positions {
             let state = self.world.block(pos[0], pos[1], pos[2]);
             let Some(Ticker::Shulker { facing }) = self.be_anims.ticker(state.0) else {
                 gone.push(pos);
@@ -133,9 +137,11 @@ impl Game<'_> {
                 pushes.push((pos, facing, push));
             }
         }
-        for pos in gone {
+        for &pos in &gone {
             self.be_anims.shulkers.remove(&pos);
         }
+        self.tick_scratch.blocks.shulker_gone = gone;
+        self.tick_scratch.blocks.shulker_positions = positions;
         pushes
     }
     /// Copies the shulker box lids into the world, where the collision queries

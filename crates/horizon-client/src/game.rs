@@ -337,6 +337,7 @@ use horizon_client::{
     assets::{Assets, RenderAssets},
     audio::Audio,
     biome::Biomes,
+    block_entities::Pos,
     blocks::{BlockFacts, Fluid},
     clock::FixedStep,
     collisions,
@@ -382,7 +383,7 @@ use horizon_world::{
     level::{
         Behaviours, BucketContent, Dimension as LevelDimension, EntityQuery, Landing, LevelAccess,
         LevelEvent, PlaceContext, PlaceOutcome, PlacementContext, PlayerContext, PlayerEffect,
-        Ticks, flags as level_flags,
+        RandomTickMask, Ticks, flags as level_flags,
     },
     registry::BlockStateId,
 };
@@ -2155,6 +2156,16 @@ struct BlockScratch {
     standing: Vec<(BlockPos, bool, f64)>,
     boat_cells: Vec<BlockPos>,
     touched: Vec<BlockPos>,
+    /// Each chunk's ticking sections and their masks, rebuilt between block
+    /// changes inside `tick_blocks`' `with_level` closure.
+    sections: Vec<(i32, Arc<RandomTickMask>)>,
+    /// The block-entity tick's spawner positions (`tick_block_entities`).
+    spawners: Vec<Pos>,
+    trial_spawners: Vec<Pos>,
+    /// The shulker box tick's dead boxes and animated positions
+    /// (`tick_shulkers`).
+    shulker_gone: Vec<[i32; 3]>,
+    shulker_positions: Vec<[i32; 3]>,
 }
 
 struct Game<'a> {
@@ -4537,10 +4548,10 @@ impl Game<'_> {
         if !debug {
             self.tick_scheduled()?;
         }
+        // Each chunk's ticking sections and their masks, read again only
+        // after a block changed.
+        let mut sections = std::mem::take(&mut self.tick_scratch.blocks.sections);
         self.with_level(|b, level, ticks| {
-            // Each chunk's ticking sections and their masks, read again only
-            // after a block changed.
-            let mut sections = Vec::new();
             horizon_client::spans::time("random_ticks", || {
                 for (x, z) in ticking.iter().copied().filter(|_| !debug) {
                     let mut read = None;
@@ -4570,6 +4581,7 @@ impl Game<'_> {
             b.tick_block_entities(level, ticks);
         });
         self.tick_scratch.blocks.ticking = ticking;
+        self.tick_scratch.blocks.sections = sections;
         // `PistonMovingBlockEntity.tick` pushes what its block just ran into,
         // with the progress it is about to take.
         let pushes = std::mem::take(&mut self.block_ticks.piston_pushes);
