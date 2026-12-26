@@ -80,6 +80,10 @@ fn sort_key(distance: f32, index: u32) -> u64 {
 pub struct SortState {
     centers: Vec<[f32; 3]>,
     last: Option<([i32; 3], [i32; 3])>,
+    /// The indices already staged in the section's GPU buffer: a re-sort that
+    /// reproduces them byte for byte skips the re-upload. Never a substitute
+    /// for the sort itself — the sort must run to know whether the order moved.
+    uploaded: Option<Vec<u32>>,
 }
 
 impl SortState {
@@ -87,6 +91,7 @@ impl SortState {
         Self {
             centers,
             last: None,
+            uploaded: None,
         }
     }
 
@@ -107,7 +112,7 @@ impl SortState {
             return None;
         }
         self.last = Some((block, [0; 3]));
-        Some(sorter.sort(
+        self.sorted_upload(sorter.sort(
             &self.centers,
             std::array::from_fn(|i| (camera[i] - f64::from(origin[i])) as f32),
         ))
@@ -131,10 +136,27 @@ impl SortState {
             return None;
         }
         self.last = Some((block, pov));
-        Some(sorter.sort(
+        self.sorted_upload(sorter.sort(
             &self.centers,
             std::array::from_fn(|i| (camera[i] - f64::from(origin[i])) as f32),
         ))
+    }
+
+    /// The strict no-op gate: an unchanged order means the GPU buffer already
+    /// holds these exact indices, so the re-upload (staged copy and DMA bytes)
+    /// is skipped. The first sort always uploads.
+    fn sorted_upload<'a>(&mut self, indices: &'a [u32]) -> Option<&'a [u32]> {
+        if self.uploaded.as_deref() == Some(indices) {
+            return None;
+        }
+        match &mut self.uploaded {
+            Some(prev) => {
+                prev.clear();
+                prev.extend_from_slice(indices);
+            }
+            None => self.uploaded = Some(indices.to_vec()),
+        }
+        Some(indices)
     }
 }
 
@@ -234,9 +256,49 @@ mod tests {
     }
 
     #[test]
+    fn unchanged_order_skips_the_reupload_and_a_moved_order_uploads() {
+        let origin = [0, 0, 0];
+        let mut state = SortState::new(vec![[0.0, 0.0, 0.0], [40.0, 0.0, 0.0]]);
+        let mut sorter = Sorter::default();
+        // The first sort always uploads: the section's buffer holds nothing yet.
+        assert!(state.update([0.5, 0.0, 0.0], origin, &mut sorter).is_some());
+        // The same camera is the viewpoint gate's no-op, not the upload's.
+        assert!(state.update([0.5, 0.0, 0.0], origin, &mut sorter).is_none());
+        // Crossing a block inside the section's viewpoint re-sorts, but the
+        // farther quad still leads: byte-identical order, no re-upload.
+        assert!(state.update([1.5, 0.0, 0.0], origin, &mut sorter).is_none());
+        // Past the midpoint the order flips and the indices go up again.
+        let flipped = state
+            .update([30.5, 0.0, 0.0], origin, &mut sorter)
+            .expect("a moved order uploads");
+        assert_eq!(flipped, &[0, 1, 2, 2, 3, 0, 4, 5, 6, 6, 7, 4]);
+        // A fresh section with the same quads and camera uploads once more:
+        // its own buffer has never been written.
+        let mut fresh = SortState::new(vec![[0.0, 0.0, 0.0], [40.0, 0.0, 0.0]]);
+        assert!(fresh.update([30.5, 0.0, 0.0], origin, &mut sorter).is_some());
+    }
+
+    #[test]
+    fn unchanged_lod_order_skips_the_reupload() {
+        let mut state = SortState::new(vec![[0.0, 0.0, 0.0], [96.0, 0.0, 0.0]]);
+        let mut sorter = Sorter::default();
+        assert!(state.update_lod([48.0, 0.0, 0.0], [0; 3], &mut sorter).is_some());
+        // Same block: the viewpoint gate's no-op.
+        assert!(state.update_lod([48.5, 0.0, 0.0], [0; 3], &mut sorter).is_none());
+        // A different block sorts again (large tiles have no section-sized
+        // shortcut); the first quad is still the far one: no re-upload.
+        assert!(state.update_lod([50.5, 0.0, 0.0], [0; 3], &mut sorter).is_none());
+        // Crossing the quads' midpoint flips the order and uploads.
+        assert!(state.update_lod([20.5, 0.0, 0.0], [0; 3], &mut sorter).is_some());
+    }
+
+    #[test]
     fn cached_viewpoint_handles_negative_and_large_coordinates() {
         let origin = [-30_000_000, -64, 30_000_000];
-        let mut state = SortState::new(vec![[0.5; 3]]);
+        // Two quads, so an order flip past their midpoint is observable:
+        // a single quad's order can never change, and its re-sorts now
+        // legitimately skip the re-upload.
+        let mut state = SortState::new(vec![[0.5; 3], [9.5, 0.5, 0.5]]);
         let mut sorter = Sorter::default();
         let camera = [-29_999_999.5, -63.5, 30_000_000.5];
         assert!(state.update(camera, origin, &mut sorter).is_some());
@@ -246,9 +308,16 @@ mod tests {
                 .update([-29_999_999.1, -63.1, 30_000_000.9], origin, &mut sorter)
                 .is_none()
         );
+        // The block step re-sorts, but the far quad still leads: no re-upload.
         assert!(
             state
                 .update([-29_999_998.9, -63.1, 30_000_000.9], origin, &mut sorter)
+                .is_none()
+        );
+        // Past the quads' midpoint the order flips and the upload happens.
+        assert!(
+            state
+                .update([-29_999_994.5, -63.1, 30_000_000.9], origin, &mut sorter)
                 .is_some()
         );
     }

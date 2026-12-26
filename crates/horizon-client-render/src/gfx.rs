@@ -11,7 +11,12 @@ use crate::{
     sprites::SpriteAnimation,
 };
 use glam::{DVec3, Mat4, Vec3, Vec4};
-use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Instant};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use wgpu::util::DeviceExt;
 use winit::window::Window;
 
@@ -480,9 +485,6 @@ const MAX_OUTLINE_EDGES: u64 = 256;
 /// exploring fits in a few.
 const SECTION_UPLOAD_CHUNK: u64 = 4 << 20;
 pub mod upload_budget;
-/// Section copies are submitted early past this many staged bytes, which
-/// bounds the staging memory frames that are not drawn can hold.
-const SECTION_COPY_LIMIT: u64 = 64 << 20;
 pub struct Frame<'a> {
     pub camera: DVec3,
     pub yaw: f32,
@@ -855,6 +857,11 @@ pub struct Renderer {
     section_copies: Option<wgpu::CommandEncoder>,
     /// Bytes staged in `section_copies`.
     section_copy_bytes: u64,
+    /// Wall interval between the last two `render` calls: the frame-time
+    /// signal `section_submit_limit` adapts the staged-copy submit threshold
+    /// with, the same thresholds the upload budget frames by.
+    last_frame_interval: Option<Duration>,
+    last_frame_end: Option<Instant>,
     /// Whether `lightmap` holds `lightmap_pixels` yet.
     lightmap_uploaded: bool,
     sprite_minimum_size: u32,
@@ -4244,6 +4251,8 @@ impl Renderer {
             section_uploads,
             section_copies: None,
             section_copy_bytes: 0,
+            last_frame_interval: None,
+            last_frame_end: None,
             lightmap_uploaded: false,
             sprite_minimum_size,
             indices,
@@ -5300,7 +5309,7 @@ impl Renderer {
                 });
             }
         }
-        if self.section_copy_bytes >= SECTION_COPY_LIMIT
+        if self.section_copy_bytes >= upload_budget::section_submit_limit(self.last_frame_interval)
             && let Some(copies) = self.take_section_copies()
         {
             crate::spans::time("upload_submit", || self.queue.submit([copies]));
@@ -6348,6 +6357,10 @@ impl Renderer {
         }
     }
     pub fn render(&mut self, frame: &Frame) -> Result<bool> {
+        let frame_end = Instant::now();
+        let previous_end = self.last_frame_end.replace(frame_end);
+        self.last_frame_interval =
+            Some(frame_end.duration_since(previous_end.unwrap_or(frame_end)));
         let scaled = self.screenshot_size();
         let rendered = match scaled {
             Some(size) => self.draw_scaled_frame(frame, size),
