@@ -24,6 +24,7 @@ use horizon_world::registry::{BlockRegistry, BlockStateId};
 use std::{
     cell::RefCell,
     collections::{HashMap, VecDeque},
+    ops::Range,
     path::Path,
     sync::Arc,
 };
@@ -268,6 +269,43 @@ const OFFSETS: [(i32, i32, i32); 6] = [
     (1, 0, 0),
 ];
 
+/// Per column of the region, the highest level that can no longer matter: its
+/// horizontal distance in blocks from the centre chunk, and at least 1 (level 1
+/// lights nothing further). Each step costs one level or more, so a cell at or
+/// below this cannot brighten any centre cell and is not propagated. Every cell
+/// of a path that does light the centre is above it, so the centre's fixed
+/// point is unchanged; only the discarded border differs.
+static SPENT: [u8; W * W] = {
+    const fn outside(v: usize) -> usize {
+        if v < 16 {
+            16 - v
+        } else if v > 31 {
+            v - 31
+        } else {
+            0
+        }
+    }
+    let mut table = [1; W * W];
+    let mut col = 0;
+    while col < W * W {
+        let distance = outside(col % W) + outside(col / W);
+        if distance > 1 {
+            table[col] = distance as u8;
+        }
+        col += 1;
+    }
+    table
+};
+
+/// The chunk-local x range of region row `z` whose light can reach the centre
+/// (`SPENT < 15`), for the chunk starting at `x_base`.
+fn reachable_x(x_base: usize, z: usize) -> Range<usize> {
+    let near = |lx: &usize| SPENT[z * W + x_base + lx] < 15;
+    let start = (0..16).find(near).unwrap_or(16);
+    let end = (start..16).rfind(near).map_or(start, |lx| lx + 1);
+    start..end
+}
+
 struct LightScratch {
     states: Vec<u16>,
     sky: Vec<u8>,
@@ -363,6 +401,8 @@ fn light_chunk_with_scratch(
         for (dx, chunk) in row.iter().enumerate() {
             let Some(chunk) = chunk else { continue };
             let x_base = dx * 16;
+            let reachable: [Range<usize>; 16] =
+                std::array::from_fn(|lz| reachable_x(x_base, z_base + lz));
             for (si, section) in chunk.sections.iter().enumerate().take(top_section) {
                 if section.is_uniform(0) {
                     continue;
@@ -379,12 +419,16 @@ fn light_chunk_with_scratch(
                     for ly in 0..16 {
                         let y_offset = (y_base + ly) * (W * W);
                         for lz in 0..16 {
-                            let p_row = y_offset + (z_base + lz) * W + x_base;
-                            states[p_row..p_row + 16].fill(packed);
+                            let row = (z_base + lz) * W + x_base;
+                            let p_row = y_offset + row;
+                            let near = &reachable[lz];
+                            states[p_row + near.start..p_row + near.end].fill(packed);
                             if emission > 0 {
-                                block[p_row..p_row + 16].fill(emission);
-                                for lx in 0..16 {
-                                    queue.push((p_row + lx) as u32);
+                                block[p_row + near.start..p_row + near.end].fill(emission);
+                                for lx in near.clone() {
+                                    if emission > SPENT[row + lx] {
+                                        queue.push((p_row + lx) as u32);
+                                    }
                                 }
                             }
                         }
@@ -397,9 +441,10 @@ fn light_chunk_with_scratch(
                     let y_offset = y * (W * W);
                     for lz in 0..16 {
                         let z = z_base + lz;
-                        let p_row = y_offset + z * W + x_base;
+                        let row = z * W + x_base;
+                        let p_row = y_offset + row;
                         let i_row = (ly << 8) | (lz << 4);
-                        for lx in 0..16 {
+                        for lx in reachable[lz].clone() {
                             let id = ids[i_row + lx];
                             if id == 0 {
                                 continue;
@@ -407,10 +452,12 @@ fn light_chunk_with_scratch(
                             let p = p_row + lx;
                             let info = tables.info[id as usize];
                             states[p] = info as u16;
-                            let emission = info >> 16;
+                            let emission = (info >> 16) as u8;
                             if emission > 0 {
-                                block[p] = emission as u8;
-                                queue.push(p as u32);
+                                block[p] = emission;
+                                if emission > SPENT[row + lx] {
+                                    queue.push(p as u32);
+                                }
                             }
                         }
                     }
@@ -438,6 +485,12 @@ fn light_chunk_with_scratch(
                 lowest[col] = h as i32;
                 continue;
             }
+            if SPENT[col] >= 15 {
+                // Not even full sky light gets from here to the centre; 0
+                // keeps the column out of its neighbours' `deepest`.
+                lowest[col] = 0;
+                continue;
+            }
             // The top layer (above the occupied range) is always open sky.
             let mut y = h as i32 - 1;
             let mut p = (h - 1) * (W * W) + col;
@@ -459,7 +512,7 @@ fn light_chunk_with_scratch(
         for z in 0..W {
             for x in 0..W {
                 let col = z * W + x;
-                if !present[col] {
+                if !present[col] || SPENT[col] >= 15 {
                     continue;
                 }
                 let own = lowest[col];
@@ -499,9 +552,6 @@ fn light_chunk_with_scratch(
             let p = queue[head] as usize;
             head += 1;
             let level = light[p];
-            if level <= 1 {
-                continue;
-            }
             let min_threshold = level - 1;
             let y = p / (W * W);
             let col = p % (W * W);
@@ -513,37 +563,40 @@ fn light_chunk_with_scratch(
             // Neighbours by linear offset; `present` only depends on the
             // column, and the axis bounds rule out wrapping.
             macro_rules! step_neighbour {
-                ($d:expr, $q:expr) => {{
+                ($d:expr, $q:expr, $col:expr) => {{
                     let q = $q;
                     if light[q] < min_threshold {
                         let to = states[q];
                         let damp = (to & 0xF).max(1) as u8;
                         if level > light[q] + damp {
                             if block_masks[from_row + (to >> 4) as usize] & (1 << $d) == 0 {
-                                light[q] = level - damp;
-                                queue.push(q as u32);
+                                let next = level - damp;
+                                light[q] = next;
+                                if next > SPENT[$col] {
+                                    queue.push(q as u32);
+                                }
                             }
                         }
                     }
                 }};
             }
             if y > 0 {
-                step_neighbour!(0, p - W * W);
+                step_neighbour!(0, p - W * W, col);
             }
             if y + 1 < h {
-                step_neighbour!(1, p + W * W);
+                step_neighbour!(1, p + W * W, col);
             }
             if z > 0 && present[col - W] {
-                step_neighbour!(2, p - W);
+                step_neighbour!(2, p - W, col - W);
             }
             if z + 1 < W && present[col + W] {
-                step_neighbour!(3, p + W);
+                step_neighbour!(3, p + W, col + W);
             }
             if x > 0 && present[col - 1] {
-                step_neighbour!(4, p - 1);
+                step_neighbour!(4, p - 1, col - 1);
             }
             if x + 1 < W && present[col + 1] {
-                step_neighbour!(5, p + 1);
+                step_neighbour!(5, p + 1, col + 1);
             }
         }
     };
@@ -1356,6 +1409,8 @@ fn relight_layer(
     }
 }
 
+#[cfg(test)]
+mod reach_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

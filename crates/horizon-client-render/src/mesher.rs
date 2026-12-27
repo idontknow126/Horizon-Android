@@ -10,7 +10,7 @@ use crate::{
     assets::{Assets, RenderAssets},
     biome::Biomes,
     blocks::{BlockFacts, RenderShape},
-    chunk::{Chunk, MIN_Y},
+    chunk::{Chunk, Light, MIN_Y, index},
     models::catalog::BakedFace,
 };
 use horizon_core::{
@@ -831,32 +831,53 @@ impl Padded {
             let in_y = (0..16).contains(&y);
             let y_base = ((y + B) as usize) * P;
             for z in -B..16 + B {
-                let in_yz = in_y && (0..16).contains(&z);
                 let row = &region[((z + 16) >> 4) as usize];
-                let lz = z & 15;
                 let row_idx = (y_base + (z + B) as usize) * P;
-                for x in -B..16 + B {
-                    let i = row_idx + (x + B) as usize;
-                    if let Some(c) = row[((x + 16) >> 4) as usize] {
-                        let lx = x & 15;
-                        blocks[i] = if in_yz && (0..16).contains(&x) {
-                            own[(y << 8 | z << 4 | x) as usize]
-                        } else {
-                            c.get(lx, wy, lz)
-                        };
-                        light[i] = c.light(lx, wy, lz);
-                    } else if let Some(c) = center_chunk {
-                        // A neighbour not loaded continues this chunk's edge
-                        // column. As lit air, the outermost chunks' water drew
-                        // a wall toward it (fluids show both sides), a light
-                        // sheet in the water where far terrain carries on.
-                        // Vanilla draws no chunk without its neighbours.
-                        let (ex, ez) = (x.clamp(0, 15), z.clamp(0, 15));
-                        blocks[i] = c.get(ex, wy, ez);
-                        light[i] = c.light(ex, wy, ez);
+                // The row crosses three chunks: `B` cells, 16 and `B` again.
+                for (cx, from, to) in [(0, -B, 0), (1, 0, 16), (2, 16, 16 + B)] {
+                    let cells = row_idx + (from + B) as usize..row_idx + (to + B) as usize;
+                    let (blocks, light) = (&mut blocks[cells.clone()], &mut light[cells]);
+                    // A neighbour not loaded continues this chunk's edge
+                    // column. As lit air, the outermost chunks' water drew
+                    // a wall toward it (fluids show both sides), a light
+                    // sheet in the water where far terrain carries on.
+                    // Vanilla draws no chunk without its neighbours.
+                    let (chunk, lz, edge) = match (row[cx], center_chunk) {
+                        (Some(c), _) => (c, z & 15, None),
+                        (None, Some(c)) => {
+                            let edge = [Some(0), None, Some(15)][cx];
+                            (c, z.clamp(0, 15), edge)
+                        }
+                        (None, None) => {
+                            blocks.fill(0);
+                            light.fill(0xF0);
+                            continue;
+                        }
+                    };
+                    let Some(section) = chunk.section_index(wy).map(|s| &chunk.sections[s]) else {
+                        // Outside the build height: air, dark below, open sky above.
+                        blocks.fill(0);
+                        light.fill(if wy < chunk.min_y() { 0 } else { 0xF0 });
+                        continue;
+                    };
+                    if let Some(x) = edge {
+                        let i = index(x, wy, lz);
+                        blocks.fill(section.get(i));
+                        light.fill(section.light(i));
+                        continue;
+                    }
+                    let start = index(from & 15, wy, lz);
+                    let run = start..start + blocks.len();
+                    if in_y && center_chunk.is_some_and(|c| std::ptr::eq(c, chunk)) {
+                        blocks.copy_from_slice(&own[run.clone()]);
                     } else {
-                        blocks[i] = 0;
-                        light[i] = 0xF0;
+                        for (block, i) in blocks.iter_mut().zip(run.clone()) {
+                            *block = section.get(i);
+                        }
+                    }
+                    match &section.light {
+                        Light::Uniform(value) => light.fill(*value),
+                        Light::Full(values) => light.copy_from_slice(&values[run]),
                     }
                 }
             }

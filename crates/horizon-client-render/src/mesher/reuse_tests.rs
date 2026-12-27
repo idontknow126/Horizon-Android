@@ -268,3 +268,143 @@ fn benchmark_padded_reuse() {
         }
     }
 }
+
+/// `Padded::fill` reading every cell through its chunk, as it did before rows.
+fn fill_by_cell(
+    pad: &mut Padded,
+    region: &[[Option<&Chunk>; 3]; 3],
+    sy: i32,
+    own: &mut [u32; 4096],
+) {
+    pad.blocks.resize(P * P * P, 0);
+    pad.light.resize(P * P * P, 0);
+    let (blocks, light) = (&mut pad.blocks, &mut pad.light);
+    let center_chunk = region[1][1];
+    let base_y = center_chunk.map_or(MIN_Y, Chunk::min_y) + sy * 16;
+    if let Some(section) = center_chunk.map(|c| &c.sections[sy as usize]) {
+        section.unpack(own);
+    } else {
+        own.fill(0);
+    }
+    for y in -B..16 + B {
+        let wy = base_y + y;
+        let in_y = (0..16).contains(&y);
+        let y_base = ((y + B) as usize) * P;
+        for z in -B..16 + B {
+            let in_yz = in_y && (0..16).contains(&z);
+            let row = &region[((z + 16) >> 4) as usize];
+            let lz = z & 15;
+            let row_idx = (y_base + (z + B) as usize) * P;
+            for x in -B..16 + B {
+                let i = row_idx + (x + B) as usize;
+                if let Some(c) = row[((x + 16) >> 4) as usize] {
+                    let lx = x & 15;
+                    blocks[i] = if in_yz && (0..16).contains(&x) {
+                        own[(y << 8 | z << 4 | x) as usize]
+                    } else {
+                        c.get(lx, wy, lz)
+                    };
+                    light[i] = c.light(lx, wy, lz);
+                } else if let Some(c) = center_chunk {
+                    // A neighbour not loaded continues this chunk's edge
+                    // column. As lit air, the outermost chunks' water drew
+                    // a wall toward it (fluids show both sides), a light
+                    // sheet in the water where far terrain carries on.
+                    // Vanilla draws no chunk without its neighbours.
+                    let (ex, ez) = (x.clamp(0, 15), z.clamp(0, 15));
+                    blocks[i] = c.get(ex, wy, ez);
+                    light[i] = c.light(ex, wy, ez);
+                } else {
+                    blocks[i] = 0;
+                    light[i] = 0xF0;
+                }
+            }
+        }
+    }
+}
+
+/// Chunks whose every cell differs from its neighbours, in block and light.
+fn noisy_region(sections: usize) -> Vec<Chunk> {
+    let layout = crate::chunk::ColumnLayout::new(MIN_Y, sections as i32 * 16).unwrap();
+    let mut seed = 9u32;
+    let mut next = move || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        seed >> 16
+    };
+    (0..9)
+        .map(|i| {
+            let mut chunk = Chunk::with_layout(i % 3 - 1, i / 3 - 1, layout);
+            for (s, section) in chunk.sections.iter_mut().enumerate() {
+                let section = std::sync::Arc::make_mut(section);
+                // Every palette form: 16, 200 and 1000 states, and one state.
+                let states = [16, 200, 1000, 1][(s + i as usize) % 4];
+                let blocks: [u32; 4096] = std::array::from_fn(|_| next() % states);
+                section.blocks = crate::chunk::Section::from_blocks(&blocks);
+                section.light = if (s + i as usize) % 5 == 0 {
+                    Light::Uniform(next() as u8)
+                } else {
+                    Light::Full(Box::new(std::array::from_fn(|_| next() as u8)))
+                };
+            }
+            chunk
+        })
+        .collect()
+}
+
+#[test]
+fn row_fill_matches_cell_reads_for_every_missing_neighbour_set() {
+    let chunks = noisy_region(4);
+    let (mut rows, mut cells) = (Padded::default(), Padded::default());
+    let mut own = Box::new([0; 4096]);
+    for missing in 0..512usize {
+        let region: [[Option<&Chunk>; 3]; 3] = std::array::from_fn(|z| {
+            std::array::from_fn(|x| (missing >> (z * 3 + x) & 1 == 0).then(|| &chunks[z * 3 + x]))
+        });
+        // The bottom and top sections reach outside the build height.
+        for sy in 0..4 {
+            rows.fill(&region, sy, &mut own);
+            fill_by_cell(&mut cells, &region, sy, &mut own);
+            assert!(rows.blocks == cells.blocks, "blocks, {missing:#b}, {sy}");
+            assert!(rows.light == cells.light, "light, {missing:#b}, {sy}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn benchmark_padded_fill() {
+    use std::{hint::black_box, time::Instant};
+    let chunks = noisy_region(24);
+    let region: [[Option<&Chunk>; 3]; 3] =
+        std::array::from_fn(|z| std::array::from_fn(|x| Some(&chunks[z * 3 + x])));
+    let mut pad = Padded::default();
+    let mut own = Box::new([0; 4096]);
+    let (mut old, mut new) = (Vec::new(), Vec::new());
+    for round in 0..201 {
+        for which in [round % 2, 1 - round % 2] {
+            let start = Instant::now();
+            for sy in 0..24 {
+                if which == 0 {
+                    fill_by_cell(&mut pad, black_box(&region), sy, &mut own);
+                } else {
+                    pad.fill(black_box(&region), sy, &mut own);
+                }
+                black_box(&pad);
+            }
+            let us = start.elapsed().as_secs_f64() * 1e6 / 24.0;
+            if round > 0 {
+                [&mut old, &mut new][which].push(us);
+            }
+        }
+    }
+    old.sort_by(f64::total_cmp);
+    new.sort_by(f64::total_cmp);
+    let (a, b) = (old[old.len() / 2], new[new.len() / 2]);
+    println!(
+        "padded fill: median {a:.1} -> {b:.1} us/section ({:.2}x); best {:.1} -> {:.1} ({:.2}x)",
+        a / b,
+        old[0],
+        new[0],
+        old[0] / new[0]
+    );
+}
