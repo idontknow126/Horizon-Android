@@ -150,3 +150,25 @@ switch. A ten-second camera flight through the area measured 31.90 FPS and
 ARM64 Clippy, ARMv7 compile checks and four flat-index planning/GPU tests passed.
 Golden Hour was enabled in-world and disabled again on this APK; this is not a
 validation of every native or classic shader pack.
+
+## Memory allocator
+
+The Android library uses mimalloc for its Rust code, as the desktop game does
+(`#[global_allocator]` in `android_lib.rs`, set up first thing in `android_main`).
+C code, the graphics driver and Java keep the system allocator, and no block is
+allocated by one and freed by the other. Native-mod builds are the same library
+built again, so they get it too; a mod crate must not declare its own.
+
+- Free pages return to the system at once (`purge_delay` 0). This costs some speed
+  on large buffers and keeps resident memory down on phones with 4 GB.
+- mimalloc's exit handler is off on Android (`destroy_on_exit` 2). It deletes the
+  pthread keys mimalloc finds its heaps through there, so a worker that allocates
+  while the process exits would get null and abort. The desktop doesn't use the keys.
+- Raising the minimum SDK to 29 needs a check first: the compiler then uses ELF
+  thread-locals, and `libmimalloc-sys` asks for the initial-exec model, which Android
+  can refuse in a library loaded with `dlopen`. Its `local_dynamic_tls` feature avoids
+  that. Below 29 thread-locals are emulated and the flag has no effect.
+
+The frame-rate and memory effect on a phone is not measured yet. The benchmark in
+`horizon-threads/src/allocator_bench.rs` ranks mimalloc against the allocator of
+the machine it runs on; a result on Linux does not predict Android's.

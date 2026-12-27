@@ -1,6 +1,8 @@
 //! Scheduling hints for the game's threads and its allocator: the few OS calls
 //! that the other crates, which forbid unsafe code, can't make themselves.
 
+#[cfg(test)]
+mod allocator_bench;
 /// The game window's boot screen, before wgpu's first frame paints over it.
 #[cfg(target_os = "windows")]
 pub mod boot_paint;
@@ -494,14 +496,26 @@ pub fn heap_tag(name: &'static str) -> Option<heap_census::Tag> {
 /// don't name it.
 const PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;
 
+/// `mi_option_destroy_on_exit` in mimalloc.h (index 22 in v2 and v3); the
+/// bindings don't name it either.
+#[cfg(any(target_os = "android", test))]
+const DESTROY_ON_EXIT: libmimalloc_sys::mi_option_t = 22;
+
 /// Set the allocator up, first thing in `main`: free pages go back to the OS
 /// at once instead of a second later. With mimalloc's delay the game held a
 /// quarter more memory than with the system heap; without it a few percent,
 /// and generation keeps most of its speed-up.
+///
+/// On Android mimalloc finds a thread's heap through pthread keys, and its exit
+/// handler deletes them: a worker still running while the process exits then
+/// gets null from every allocation and aborts. Above 1, `destroy_on_exit` skips
+/// that handler (`_mi_auto_process_done` in init.c); the OS takes the memory.
 pub fn configure_allocator() {
-    // SAFETY: sets one integer option, which mimalloc reads at each purge.
+    // SAFETY: sets integer options, which mimalloc reads at each purge and at exit.
     unsafe {
         libmimalloc_sys::mi_option_set(PURGE_DELAY, 0);
+        #[cfg(target_os = "android")]
+        libmimalloc_sys::mi_option_set(DESTROY_ON_EXIT, 2);
     }
 }
 
@@ -834,6 +848,34 @@ mod tests {
         }
         super::configure_allocator();
         assert_eq!(get(), 0);
+    }
+
+    /// The option indices written out above name the options meant, in the
+    /// mimalloc this build links: it prints its options in index order.
+    #[test]
+    fn option_indices_match_the_linked_mimalloc() {
+        use std::ffi::{CStr, c_char, c_void};
+        unsafe extern "C" {
+            fn mi_options_print_out(
+                out: extern "C" fn(*const c_char, *mut c_void),
+                arg: *mut c_void,
+            );
+        }
+        extern "C" fn collect(text: *const c_char, arg: *mut c_void) {
+            // SAFETY: mimalloc passes a C string and the `String` given below.
+            unsafe {
+                (*arg.cast::<String>()).push_str(&CStr::from_ptr(text).to_string_lossy());
+            }
+        }
+        let mut text = String::new();
+        // SAFETY: `collect` has mi_output_fun's signature, and `text` outlives the call.
+        unsafe { mi_options_print_out(collect, (&raw mut text).cast()) };
+        let names: Vec<&str> = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("option '")?.split('\'').next())
+            .collect();
+        assert_eq!(names[super::PURGE_DELAY as usize], "purge_delay", "{text}");
+        assert_eq!(names[super::DESTROY_ON_EXIT as usize], "destroy_on_exit");
     }
 }
 
