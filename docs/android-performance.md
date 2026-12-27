@@ -150,3 +150,21 @@ switch. A ten-second camera flight through the area measured 31.90 FPS and
 ARM64 Clippy, ARMv7 compile checks and four flat-index planning/GPU tests passed.
 Golden Hour was enabled in-world and disabled again on this APK; this is not a
 validation of every native or classic shader pack.
+
+## Compiled pipelines kept between launches
+
+Android's Vulkan drivers leave caching compiled pipelines to the app. Horizon
+keeps them in the app's private cache folder (`pipelines/`), stored a few seconds
+after a renderer's or shader pack's first frames, on a thread of its own, and only
+when there is more to store than before (at most 16 MiB). OpenGL ES and desktop
+builds do not use it.
+
+A stored file is used only when its checksum, GPU, driver, ABI and app build all
+match. A marker file is down whenever the driver works with the cache. If a launch
+finds it, the previous one died there: the cache is deleted and that launch
+compiles everything itself; after three such launches the build stops using a
+cache. A native crash that Android reports later also deletes an older cache.
+A process killed while loading looks the same as a crash and costs one launch
+without the cache.
+
+The effect on launch time has not been measured yet. Frame rates do not change.

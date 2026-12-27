@@ -385,7 +385,7 @@ fn entity_pipeline(
             targets: &[],
         }),
         multiview_mask: None,
-        cache: None,
+        cache: super::pipeline_cache::of(device).get(),
     })
 }
 
@@ -537,7 +537,7 @@ impl NativeShadow {
                     targets: if translucent { &color_target } else { &[] },
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache: super::pipeline_cache::of(device).get(),
             })
         };
         let instanced = layout(None);

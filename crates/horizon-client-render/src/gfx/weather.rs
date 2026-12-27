@@ -70,7 +70,7 @@ impl Weather {
                 })],
             }),
             multiview_mask: None,
-            cache: None,
+            cache: super::pipeline_cache::of(device).get(),
         });
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Weather time"),
@@ -304,7 +304,7 @@ pub(super) fn native_pipeline(
             })],
         }),
         multiview_mask: None,
-        cache: None,
+        cache: super::pipeline_cache::of(device).get(),
     });
     if let Some(e) = pollster::block_on(scope.pop()) {
         return Err(format!("{}: {e}", stage.file));
