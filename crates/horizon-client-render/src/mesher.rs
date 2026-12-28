@@ -8,7 +8,7 @@ mod lighting;
 mod sides;
 use crate::{
     assets::{Assets, RenderAssets},
-    biome::Biomes,
+    biome::{Biomes, GrassModifier},
     blocks::{BlockFacts, RenderShape},
     chunk::{Chunk, Light, MIN_Y, index},
     models::catalog::BakedFace,
@@ -329,98 +329,89 @@ pub const ALL_VISIBLE: u64 = (1 << 36) - 1;
 fn visibility(pad: &Padded, info: &[Info]) -> u64 {
     visibility_reusing(pad, info, &mut Vec::new())
 }
+#[cfg(test)]
 fn visibility_reusing(pad: &Padded, info: &[Info], stack: &mut Vec<usize>) -> u64 {
+    let classes: Vec<u8> = info.iter().map(class).collect();
+    visibility_of_rows(&mut Rows::new(pad, &classes).open(), stack)
+}
+/// The section's non-opaque cells as `open[y << 4 | z]`, bit `x` (emptied by
+/// the fill). `stack` holds `row << 16 | cells` still to spread from. Whole
+/// runs along x are taken at once; the order cells are reached in does not
+/// matter, a region only counts by the faces it touches.
+fn visibility_of_rows(open: &mut [u16; 256], stack: &mut Vec<usize>) -> u64 {
     // The all-visible shortcut can leave a partially filled stack behind.
     stack.clear();
-    // Opaque cells are already visited: resolve each state's opacity once,
-    // then reuse this map for the flood fill and the uniform-section shortcuts.
-    let mut seen = [false; 4096];
-    let mut opaque_count = 0;
-    for y in 0..16 {
-        for z in 0..16 {
-            let row = pi(0, y, z);
-            for x in 0..16 {
-                let opaque = info[pad.blocks[row + x] as usize].solid;
-                seen[(y as usize) << 8 | (z as usize) << 4 | x] = opaque;
-                opaque_count += usize::from(opaque);
-            }
-        }
-    }
-    if opaque_count == 0 {
+    if open.iter().all(|&row| row == u16::MAX) {
         return ALL_VISIBLE;
     }
-    if opaque_count == 4096 {
-        return 0;
-    }
     let mut result = 0u64;
-    for start in 0..4096usize {
-        if seen[start] {
-            continue;
-        }
-        let mut faces = 0u8;
-        seen[start] = true;
-        stack.push(start);
-        while let Some(c) = stack.pop() {
-            let (x, y, z) = ((c & 15) as i32, (c >> 8) as i32, ((c >> 4) & 15) as i32);
-            if y == 0 {
-                faces |= 1 << 0;
-            }
-            if y == 15 {
-                faces |= 1 << 1;
-            }
-            if z == 0 {
-                faces |= 1 << 2;
-            }
-            if z == 15 {
-                faces |= 1 << 3;
-            }
-            if x == 0 {
-                faces |= 1 << 4;
-            }
-            if x == 15 {
-                faces |= 1 << 5;
-            }
-            // A single connected region touching all six faces sets every
-            // pair (including the diagonal); unvisited cavities cannot add more.
-            if faces == 0b11_1111 {
-                return ALL_VISIBLE;
-            }
-            for (dx, dy, dz) in [
-                (1, 0, 0),
-                (-1, 0, 0),
-                (0, 1, 0),
-                (0, -1, 0),
-                (0, 0, 1),
-                (0, 0, -1),
-            ] {
-                let (nx, ny, nz) = (x + dx, y + dy, z + dz);
-                if !(0..16).contains(&nx) || !(0..16).contains(&ny) || !(0..16).contains(&nz) {
+    for start in 0..256usize {
+        while open[start] != 0 {
+            let mut faces = 0u8;
+            stack.push(start << 16 | 1 << open[start].trailing_zeros());
+            while let Some(next) = stack.pop() {
+                let row = next >> 16;
+                let run = spread(next as u16, open[row]);
+                if run == 0 {
                     continue;
                 }
-                let n = (ny << 8 | nz << 4 | nx) as usize;
-                if !seen[n] {
-                    seen[n] = true;
-                    stack.push(n);
+                open[row] &= !run;
+                let (y, z) = (row >> 4, row & 15);
+                faces |= u8::from(y == 0)
+                    | u8::from(y == 15) << 1
+                    | u8::from(z == 0) << 2
+                    | u8::from(z == 15) << 3
+                    | u8::from(run & 1 != 0) << 4
+                    | u8::from(run & 1 << 15 != 0) << 5;
+                // A single connected region touching all six faces sets every
+                // pair (including the diagonal); unvisited cavities cannot add more.
+                if faces == 0b11_1111 {
+                    return ALL_VISIBLE;
                 }
-            }
-        }
-        for a in 0..6 {
-            if faces & (1 << a) != 0 {
-                for b in 0..6 {
-                    if faces & (1 << b) != 0 {
-                        result |= 1 << (a * 6 + b);
+                for (inside, neighbour) in [
+                    (y > 0, row.wrapping_sub(16)),
+                    (y < 15, row + 16),
+                    (z > 0, row.wrapping_sub(1)),
+                    (z < 15, row + 1),
+                ] {
+                    if inside && run & open[neighbour] != 0 {
+                        stack.push(neighbour << 16 | usize::from(run & open[neighbour]));
                     }
                 }
             }
-        }
-        if result == ALL_VISIBLE {
-            return result;
+            for a in 0..6 {
+                if faces & (1 << a) != 0 {
+                    result |= u64::from(faces) << (a * 6);
+                }
+            }
+            if result == ALL_VISIBLE {
+                return result;
+            }
         }
     }
     result
 }
+/// The cells of `open` joined to `cells` by an unbroken run of `open` cells
+/// (`cells` outside `open` do not count).
+#[inline]
+fn spread(cells: u16, open: u16) -> u16 {
+    let (mut up, mut down) = (cells & open, cells & open);
+    let (mut up_open, mut down_open) = (open, open);
+    // Runs double in reach at each step: 1, 2, 4, then 8 cells further.
+    for step in [1, 2, 4, 8] {
+        up |= up_open & up << step;
+        up_open &= up_open << step;
+        down |= down_open & down >> step;
+        down_open &= down_open >> step;
+    }
+    up | down
+}
+#[cfg(test)]
+mod equality_tests;
 #[cfg(test)]
 mod particle_tests;
+#[cfg(test)]
+mod reference;
 #[cfg(test)]
 mod visibility_tests;
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -478,6 +469,19 @@ struct Info {
     /// the full width (vertical faces: 1 when the whole square is covered).
     cover: [f32; 6],
 }
+/// `class`'s bits, which `Rows::new` takes apart by position: `isSolidRender`.
+const SOLID: u8 = 1;
+/// `LeavesBlock`.
+const LEAVES: u8 = 2;
+/// The state is listed in the mesh (block entity, light) even when buried.
+const LISTED: u8 = 4;
+/// What [`Rows`] reads of a state, one byte instead of a whole `Info`.
+fn class(info: &Info) -> u8 {
+    let flag = |set: bool, bit: u8| if set { bit } else { 0 };
+    flag(info.solid, SOLID)
+        | flag(info.leaves, LEAVES)
+        | flag(info.block_entity || info.emission > 0, LISTED)
+}
 /// Derived per-state facts, exposed for the section-mesh parity gate.
 #[derive(Clone, Copy, Debug)]
 pub struct MeshFacts {
@@ -493,6 +497,8 @@ pub struct MeshFacts {
 }
 pub struct MeshTables {
     info: Vec<Info>,
+    /// `class` of each state.
+    classes: Vec<u8>,
     pub visibility: FaceVisibility,
     water_still: u16,
     water_flow: u16,
@@ -654,6 +660,7 @@ impl MeshTables {
             });
         }
         Ok(Self {
+            classes: info.iter().map(class).collect(),
             info,
             visibility,
             water_still: layer("minecraft:block/water_still")?,
@@ -820,7 +827,7 @@ impl Padded {
         let center_chunk = region[1][1];
         let base_y = center_chunk.map_or(MIN_Y, Chunk::min_y) + sy * 16;
         // The section itself is unpacked in one pass; the border cells of the
-        // neighbouring sections are read one by one.
+        // neighbouring sections are read in runs along x.
         if let Some(section) = center_chunk.map(|c| &c.sections[sy as usize]) {
             section.unpack(own);
         } else {
@@ -871,9 +878,7 @@ impl Padded {
                     if in_y && center_chunk.is_some_and(|c| std::ptr::eq(c, chunk)) {
                         blocks.copy_from_slice(&own[run.clone()]);
                     } else {
-                        for (block, i) in blocks.iter_mut().zip(run.clone()) {
-                            *block = section.get(i);
-                        }
+                        section.blocks.read_range(run.start, blocks);
                     }
                     match &section.light {
                         Light::Uniform(value) => light.fill(*value),
@@ -883,6 +888,54 @@ impl Padded {
             }
         }
     }
+}
+/// The cells of a `Padded` by state class, one row along x per `(y, z)`: bit
+/// `x + B` of row `(y + B) * P + z + B`.
+struct Rows {
+    solid: [u32; P * P],
+    leaves: [u32; P * P],
+    listed: [u32; P * P],
+    /// Not state 0.
+    blocks: [u32; P * P],
+}
+impl Rows {
+    fn new(pad: &Padded, classes: &[u8]) -> Self {
+        let mut rows = Self {
+            solid: [0; P * P],
+            leaves: [0; P * P],
+            listed: [0; P * P],
+            blocks: [0; P * P],
+        };
+        for (r, cells) in pad.blocks.chunks_exact(P).enumerate() {
+            let (mut solid, mut leaves, mut listed, mut blocks) = (0, 0, 0, 0);
+            for (bit, &id) in cells.iter().enumerate() {
+                // An unknown state has no class; reading its `Info` panics.
+                let class = u32::from(classes.get(id as usize).copied().unwrap_or(0));
+                solid |= (class & 1) << bit;
+                leaves |= (class >> 1 & 1) << bit;
+                listed |= (class >> 2 & 1) << bit;
+                blocks |= u32::from(id != 0) << bit;
+            }
+            rows.solid[r] = solid;
+            rows.leaves[r] = leaves;
+            rows.listed[r] = listed;
+            rows.blocks[r] = blocks;
+        }
+        rows
+    }
+    /// The section's own cells that are not solid, for `visibility_of_rows`.
+    fn open(&self) -> [u16; 256] {
+        std::array::from_fn(|i| {
+            let row = (i / 16 + B as usize) * P + i % 16 + B as usize;
+            !(self.solid[row] >> B) as u16
+        })
+    }
+}
+/// The cells of `row` whose six neighbours are all set in `rows` (for cells and
+/// rows at most one block outside the section).
+#[inline]
+fn surrounded(rows: &[u32; P * P], row: usize) -> u32 {
+    rows[row] << 1 & rows[row] >> 1 & rows[row - 1] & rows[row + 1] & rows[row - P] & rows[row + P]
 }
 /// Per-worker temporary arrays. They never hold resource-pack references or
 /// geometry still owned by the renderer, and total about 88 KiB per worker.
@@ -1041,34 +1094,44 @@ impl<'a> Tints<'a> {
         let [cx, cz, base_y] = self.origin;
         let (bx, by, bz) = (cx * 16, base_y + y, cz * 16);
         let (mut red, mut green, mut blue) = (0, 0, 0);
+        // The last biome's colour, where it is the same at every block.
+        let mut last = None;
         for dz in -r..=r {
             for dx in -r..=r {
                 let cell = ((z + dz + r) as usize) * dim + (x + dx + r) as usize;
-                let mut biome = layer.zoomed[cell];
-                if biome == NO_BIOME {
-                    // BiomeManager.getBiome over the loaded chunks (plains
-                    // where there is none).
-                    let q = self
-                        .zoom
-                        .quart_at_block(BlockPos::new(bx + x + dx, by, bz + z + dz));
-                    let (rx, rz) = ((q[0] >> 2) - cx + 1, (q[2] >> 2) - cz + 1);
-                    biome = if (0..3).contains(&rx) && (0..3).contains(&rz) {
-                        self.region[rz as usize][rx as usize].map_or(self.plains, |c| {
-                            c.biome((q[0] & 3) * 4, q[1] * 4, (q[2] & 3) * 4)
-                        })
-                    } else {
-                        self.plains
-                    };
-                    layer.zoomed[cell] = biome;
+                if layer.zoomed[cell] == NO_BIOME {
+                    let at = BlockPos::new(bx + x + dx, by, bz + z + dz);
+                    zoom_cell(
+                        self.region,
+                        self.zoom,
+                        self.plains,
+                        [cx, cz],
+                        r,
+                        at,
+                        &mut layer.zoomed,
+                    );
                 }
-                let c = match resolver {
-                    Resolver::Grass => {
-                        self.biomes
-                            .grass(biome, f64::from(bx + x + dx), f64::from(bz + z + dz))
+                let biome = layer.zoomed[cell];
+                let c = match last {
+                    Some((same, color)) if same == biome => color,
+                    _ => {
+                        let info = self.biomes.get(biome);
+                        let color = match resolver {
+                            Resolver::Grass => self.biomes.grass(
+                                biome,
+                                f64::from(bx + x + dx),
+                                f64::from(bz + z + dz),
+                            ),
+                            Resolver::Foliage => info.foliage,
+                            Resolver::Dry => info.dry_foliage,
+                            Resolver::Water => info.water,
+                        };
+                        // Swamp grass changes from block to block.
+                        let varies = matches!(resolver, Resolver::Grass)
+                            && info.modifier == GrassModifier::Swamp;
+                        last = (!varies).then_some((biome, color));
+                        color
                     }
-                    Resolver::Foliage => self.biomes.get(biome).foliage,
-                    Resolver::Dry => self.biomes.get(biome).dry_foliage,
-                    Resolver::Water => self.biomes.get(biome).water,
                 };
                 red += c >> 16 & 255;
                 green += c >> 8 & 255;
@@ -1079,6 +1142,55 @@ impl<'a> Tints<'a> {
         let color = (red / n) << 16 | (green / n) << 8 | (blue / n);
         layer.colors[resolver as usize][slot] = color;
         color
+    }
+}
+/// `BiomeManager.getBiome` over the loaded chunks (`plains` where there is
+/// none) for the blocks of `at`'s layer that zoom between the same eight quart
+/// corners as `at` does: when the corners hold one biome it is every block's,
+/// whichever corner is closest. `zoomed` covers chunk `[cx, cz]` and `r` blocks
+/// around it.
+fn zoom_cell(
+    region: &[[Option<&Chunk>; 3]; 3],
+    zoom: BiomeZoom,
+    plains: u16,
+    [cx, cz]: [i32; 2],
+    r: i32,
+    at: BlockPos,
+    zoomed: &mut [u16],
+) {
+    let base = [at.x, at.y, at.z].map(|v| (v - 2) >> 2);
+    // In `corner_jitter`'s order.
+    let corners: [u16; 8] = std::array::from_fn(|corner| {
+        let q = [
+            base[0] + (corner >> 2 & 1) as i32,
+            base[1] + (corner >> 1 & 1) as i32,
+            base[2] + (corner & 1) as i32,
+        ];
+        let (rx, rz) = ((q[0] >> 2) - cx + 1, (q[2] >> 2) - cz + 1);
+        if (0..3).contains(&rx) && (0..3).contains(&rz) {
+            region[rz as usize][rx as usize].map_or(plains, |c| {
+                c.biome((q[0] & 3) * 4, q[1] * 4, (q[2] & 3) * 4)
+            })
+        } else {
+            plains
+        }
+    });
+    let uniform = corners.iter().all(|&b| b == corners[0]);
+    let jitter = (!uniform).then(|| zoom.corner_jitter(base));
+    let dim = 16 + 2 * r;
+    // The cell's blocks along an axis, as indices into `zoomed`.
+    let span = |base: i32, chunk: i32| {
+        let start = base * 4 + 2 - chunk * 16 + r;
+        start.max(0)..(start + 4).min(dim)
+    };
+    for z in span(base[2], cz) {
+        for x in span(base[0], cx) {
+            let corner = jitter.as_ref().map_or(0, |jitter| {
+                let block = BlockPos::new(cx * 16 + x - r, at.y, cz * 16 + z - r);
+                BiomeZoom::select_corner(block, jitter)
+            });
+            zoomed[(z * dim + x) as usize] = corners[corner];
+        }
     }
 }
 /// Packs 8-bit RGB into the vertex's RGBA8 (red in the low byte), opaque.
@@ -1135,7 +1247,10 @@ impl Mesher<'_> {
         let own = scratch.own.get_or_insert_with(|| Box::new([0; 4096]));
         scratch.padded.fill(region, sy, own);
         let pad = &scratch.padded;
-        out.visibility = visibility_reusing(pad, &self.tables.info, &mut scratch.visibility);
+        let rows = Rows::new(pad, &self.tables.classes);
+        out.visibility = visibility_of_rows(&mut rows.open(), &mut scratch.visibility);
+        // Solid or leaves.
+        let cover: [u32; P * P] = std::array::from_fn(|r| rows.solid[r] | rows.leaves[r]);
         let base_y = center.min_y() + sy * 16;
         let mut tints = Tints::new(
             region,
@@ -1148,11 +1263,23 @@ impl Mesher<'_> {
         let catalog = &self.render.model_catalog;
         for y in 0..16 {
             for z in 0..16 {
-                for x in 0..16 {
+                let row = (y + B) as usize * P + (z + B) as usize;
+                // Blocks hidden on all six sides draw nothing: opaque ones (with
+                // `cutout_leaves` off, leaves too) behind opaque ones, and buried
+                // interior leaf blocks surrounded by leaves or solid blocks, so dense
+                // tree canopies do not emit thousands of hidden layers.
+                let buried = if self.cutout_leaves {
+                    rows.solid[row] & surrounded(&rows.solid, row)
+                        | rows.leaves[row] & surrounded(&cover, row)
+                } else {
+                    cover[row] & surrounded(&cover, row)
+                };
+                let mut cells = rows.blocks[row] & (!buried | rows.listed[row]) & 0xFFFF << B;
+                while cells != 0 {
+                    let bit = cells.trailing_zeros();
+                    cells &= cells - 1;
+                    let x = bit as i32 - B;
                     let id = pad.blocks[pi(x, y, z)];
-                    if id == 0 {
-                        continue;
-                    }
                     let state = &info[id as usize];
                     if state.block_entity {
                         out.block_entities
@@ -1162,25 +1289,7 @@ impl Mesher<'_> {
                         out.lights
                             .push(([center.x * 16 + x, base_y + y, center.z * 16 + z], id));
                     }
-                    let block_opaque = |s: &Info| s.solid || (!self.cutout_leaves && s.leaves);
-                    if block_opaque(state)
-                        && Direction::ALL.iter().all(|d| {
-                            let [dx, dy, dz] = d.normal();
-                            block_opaque(&info[pad.blocks[pi(x + dx, y + dy, z + dz)] as usize])
-                        })
-                    {
-                        continue;
-                    }
-                    // Cull buried interior leaf blocks surrounded on all 6 sides by leaves or
-                    // solid blocks so dense tree canopies do not emit thousands of hidden layers.
-                    if self.cutout_leaves
-                        && state.leaves
-                        && Direction::ALL.iter().all(|d| {
-                            let [dx, dy, dz] = d.normal();
-                            let ni = &info[pad.blocks[pi(x + dx, y + dy, z + dz)] as usize];
-                            ni.solid || ni.leaves
-                        })
-                    {
+                    if buried >> bit & 1 != 0 {
                         continue;
                     }
                     if state.fluid.kind() != FluidKind::Empty {
@@ -1219,18 +1328,14 @@ impl Mesher<'_> {
                     for d in Direction::ALL {
                         let [dx, dy, dz] = d.normal();
                         let neighbor = pad.blocks[pi(x + dx, y + dy, z + dz)];
-                        let other = &info[neighbor as usize];
-                        if state.leaves && other.leaves {
+                        if state.leaves && info[neighbor as usize].leaves {
                             if !self.cutout_leaves {
                                 visible[d as usize] = false;
                                 continue;
                             }
-                            let other_surrounded = Direction::ALL.iter().all(|nd| {
-                                let [nx, ny, nz] = nd.normal();
-                                let ni = &info[pad.blocks[pi(x + dx + nx, y + dy + ny, z + dz + nz)]
-                                    as usize];
-                                ni.solid || ni.leaves
-                            });
+                            let other_row = (y + dy + B) as usize * P + (z + dz + B) as usize;
+                            let other_surrounded =
+                                surrounded(&cover, other_row) >> (x + dx + B) & 1 != 0;
                             if other_surrounded {
                                 // Boundary between the outer cutout leaf shell and the buried
                                 // canopy core: render as opaque so looking through outer leaf

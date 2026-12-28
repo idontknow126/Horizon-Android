@@ -469,6 +469,34 @@ impl PalettedContainer {
             }
         }
     }
+    /// The values of the entries from `start` on, as many as `out` takes:
+    /// `get` of each, with the palette and the first word found once.
+    pub fn read_range(&self, start: usize, out: &mut [u32]) {
+        assert!(start + out.len() <= self.strategy.entries());
+        match &self.palette {
+            Palette::Single(value) => out.fill(*value),
+            Palette::List(list) => self.each_raw(start, out, |id| list[id as usize]),
+            Palette::Global => self.each_raw(start, out, |id| id as u32),
+        }
+    }
+    #[inline]
+    fn each_raw(&self, start: usize, out: &mut [u32], value: impl Fn(u64) -> u32) {
+        if out.is_empty() {
+            return;
+        }
+        let bits = u32::from(self.bits);
+        let m = mask(self.bits);
+        let (mut word, mut shift) = locate(self.bits, start);
+        for cell in out {
+            // Values never span words.
+            if shift + bits > 64 {
+                word += 1;
+                shift = 0;
+            }
+            *cell = value(self.words[word] >> shift & m);
+            shift += bits;
+        }
+    }
     /// The palette id of every entry in index order, and the list palette
     /// they index (`get(i)` is `list[ids[i]]`), without looking the values
     /// up; `None` (and `ids` untouched) for a single-value or global palette.
@@ -895,6 +923,62 @@ mod tests {
         let i = (rng(&mut state) % entries as u64) as usize;
         set.set(i, plain[i]);
         assert_eq!(set, c);
+    }
+
+    #[test]
+    fn range_reads_match_entry_reads_at_every_width() {
+        let mut state = 0x5EED_1234_9876_0001;
+        let mut widths = std::collections::BTreeSet::new();
+        for strategy in (1..=31)
+            .map(Strategy::blocks)
+            .chain((4..=31).map(Strategy::biomes))
+        {
+            let entries = strategy.entries();
+            // Single, each list width, and (past 256 or 8 values) global.
+            for distinct in [1u64, 2, 5, 9, 16, 17, 33, 65, 129, 256, 257, 4096] {
+                let limit = 1u64 << strategy.global_bits;
+                let values: Vec<u32> = (0..entries)
+                    .map(|_| {
+                        let v = rng(&mut state) % distinct;
+                        // Spread over the global palette's range, its top included.
+                        (limit - 1 - v % limit) as u32
+                    })
+                    .collect();
+                let c = PalettedContainer::from_values(strategy, &values);
+                widths.insert((c.is_global(), c.bits()));
+                for i in 0..200 {
+                    let (start, len) = match i {
+                        0 => (0, entries),
+                        1 => (entries, 0),
+                        2 => (entries - 1, 1),
+                        3 => (0, 0),
+                        _ => {
+                            let start = rng(&mut state) as usize % entries;
+                            let len = rng(&mut state) as usize % (entries - start).min(70);
+                            (start, len + 1)
+                        }
+                    };
+                    let mut out = vec![u32::MAX; len];
+                    c.read_range(start, &mut out);
+                    let expected: Vec<u32> = (start..start + len).map(|i| c.get(i)).collect();
+                    assert_eq!(out, expected, "{strategy:?} {distinct} {start} {len}");
+                    assert_eq!(out, values[start..start + len]);
+                }
+            }
+        }
+        // Every width a container can store was read, list and global.
+        for bits in 4..=8 {
+            assert!(widths.contains(&(false, bits)), "list {bits}");
+        }
+        for bits in 9..=31 {
+            assert!(widths.contains(&(true, bits)), "global {bits}");
+        }
+    }
+
+    #[test]
+    #[should_panic]
+    fn a_range_past_the_end_panics() {
+        PalettedContainer::new(Strategy::blocks(16), 7).read_range(4095, &mut [0; 2]);
     }
 
     #[test]
