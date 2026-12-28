@@ -11,7 +11,7 @@
 //!
 //! The final values of vanilla's queue-based engine are the maximum over all
 //! paths, so a flood fill to the fixed point reproduces them. Light travels at
-//! most 15 blocks, so the 48-wide region determines the centre exactly.
+//! most 15 blocks, so the 3x3 chunks determine the centre exactly.
 //! `relight_block` applies vanilla's incremental decrease/increase passes
 //! directly to resident chunks after a block change.
 use crate::fast_hash::FxHashMap;
@@ -29,7 +29,6 @@ use std::{
     sync::Arc,
 };
 
-const W: usize = 48;
 /// Face ID 0: empty occlusion face; 1: the full square.
 const EMPTY: u16 = 0;
 const FULL: u16 = 1;
@@ -269,26 +268,36 @@ const OFFSETS: [(i32, i32, i32); 6] = [
     (1, 0, 0),
 ];
 
+/// Blocks around the centre chunk the flood fill works on. Light starts at 15 at
+/// most and loses at least one level per block, so 14 blocks out is the
+/// furthest a cell can matter; one more keeps the neighbours of every such cell
+/// inside the region.
+const EDGE: usize = 15;
+/// Width of the flood-filled region, and cells in one of its layers.
+const SIDE: usize = 16 + 2 * EDGE;
+const LAYER: usize = SIDE * SIDE;
+/// The level of a column light never leaves: above every light level.
+const CLOSED: u8 = u8::MAX;
+
 /// Per column of the region, the highest level that can no longer matter: its
 /// horizontal distance in blocks from the centre chunk, and at least 1 (level 1
 /// lights nothing further). Each step costs one level or more, so a cell at or
 /// below this cannot brighten any centre cell and is not propagated. Every cell
 /// of a path that does light the centre is above it, so the centre's fixed
-/// point is unchanged; only the discarded border differs.
-static SPENT: [u8; W * W] = {
+/// point is unchanged; only the discarded border differs. The outermost columns
+/// are 15 or more away: no light is ever propagated from them.
+static SPENT: [u8; LAYER] = {
     const fn outside(v: usize) -> usize {
-        if v < 16 {
-            16 - v
-        } else if v > 31 {
-            v - 31
+        if v < EDGE {
+            EDGE - v
         } else {
-            0
+            v.saturating_sub(EDGE + 15)
         }
     }
-    let mut table = [1; W * W];
+    let mut table = [1; LAYER];
     let mut col = 0;
-    while col < W * W {
-        let distance = outside(col % W) + outside(col / W);
+    while col < LAYER {
+        let distance = outside(col % SIDE) + outside(col / SIDE);
         if distance > 1 {
             table[col] = distance as u8;
         }
@@ -297,24 +306,40 @@ static SPENT: [u8; W * W] = {
     table
 };
 
-/// The chunk-local x range of region row `z` whose light can reach the centre
-/// (`SPENT < 15`), for the chunk starting at `x_base`.
-fn reachable_x(x_base: usize, z: usize) -> Range<usize> {
-    let near = |lx: &usize| SPENT[z * W + x_base + lx] < 15;
-    let start = (0..16).find(near).unwrap_or(16);
-    let end = (start..16).rfind(near).map_or(start, |lx| lx + 1);
-    start..end
+/// Where a chunk's columns lie in the region: per chunk-local z, the local x
+/// range whose light can reach the centre (`SPENT < 15`) and the region column
+/// of its first one. `dx` and `dz` are the chunk's place in the 3x3.
+fn reachable(dx: usize, dz: usize) -> [(Range<usize>, usize); 16] {
+    std::array::from_fn(|lz| {
+        // Region position of a block, None outside the region.
+        let at = |d: usize, l: usize| (d * 16 + l + EDGE).checked_sub(16).filter(|v| *v < SIDE);
+        let col = |lx: usize| Some(at(dz, lz)? * SIDE + at(dx, lx)?);
+        let near = |lx: &usize| col(*lx).is_some_and(|col| SPENT[col] < 15);
+        match (0..16).find(near) {
+            Some(start) => {
+                let end = (start..16).rfind(near).map_or(start, |lx| lx + 1);
+                (start..end, col(start).unwrap_or(0))
+            }
+            None => (0..0, 0),
+        }
+    })
 }
 
 struct LightScratch {
     states: Vec<u16>,
+    /// Empty without sky light.
     sky: Vec<u8>,
+    /// Empty until the region's first light source is found.
     block: Vec<u8>,
     queue: Vec<u32>,
     sky_queue: Vec<u32>,
-    present: Vec<bool>,
-    lowest: Vec<i32>,
+    /// `SPENT`, with the columns of missing chunks `CLOSED`.
+    spent: Vec<u8>,
+    lowest: Vec<u32>,
+    /// Columns still open to the sky at the layer being looked at.
+    open: Vec<u16>,
     ids: Box<[u32; 4096]>,
+    slots: Box<[u16; 4096]>,
 }
 
 impl LightScratch {
@@ -325,9 +350,11 @@ impl LightScratch {
             block: Vec::new(),
             queue: Vec::new(),
             sky_queue: Vec::new(),
-            present: vec![false; W * W],
-            lowest: vec![0; W * W],
+            spent: vec![0; LAYER],
+            lowest: vec![0; LAYER],
+            open: Vec::with_capacity(LAYER),
             ids: Box::new([0u32; 4096]),
+            slots: Box::new([0u16; 4096]),
         }
     }
 
@@ -379,55 +406,104 @@ fn light_chunk_with_scratch(
     // One extra section above the highest occupied one: block light rises
     // up to 14 blocks into it (sky light there is always 15).
     let h = ((top_section + 1) * 16).min(sections * 16);
-    let total = W * W * h;
+    let total = LAYER * h;
 
     scratch.states.clear();
     scratch.states.resize(total, 0);
     scratch.sky.clear();
-    scratch.sky.resize(total, 0);
     scratch.block.clear();
-    scratch.block.resize(total, 0);
     scratch.clear_queues();
 
     let states = &mut scratch.states[..total];
-    let sky = &mut scratch.sky[..total];
-    let block = &mut scratch.block[..total];
+    let sky = &mut scratch.sky;
+    let block = &mut scratch.block;
     let queue = &mut scratch.queue;
     let sky_queue = &mut scratch.sky_queue;
+    let spent = &mut scratch.spent[..LAYER];
+    let lowest = &mut scratch.lowest[..LAYER];
+    let open = &mut scratch.open;
     let ids = &mut scratch.ids;
+    let slots = &mut scratch.slots;
 
+    // Missing neighbour chunks don't pass light on: whatever enters one of
+    // their columns stays there.
+    spent.fill(CLOSED);
     for (dz, row) in region.iter().enumerate() {
-        let z_base = dz * 16;
         for (dx, chunk) in row.iter().enumerate() {
             let Some(chunk) = chunk else { continue };
-            let x_base = dx * 16;
-            let reachable: [Range<usize>; 16] =
-                std::array::from_fn(|lz| reachable_x(x_base, z_base + lz));
+            let rows = reachable(dx, dz);
+            for (near, col) in &rows {
+                let cols = *col..col + near.len();
+                spent[cols.clone()].copy_from_slice(&SPENT[cols]);
+            }
             for (si, section) in chunk.sections.iter().enumerate().take(top_section) {
                 if section.is_uniform(0) {
                     continue;
                 }
                 let y_base = si * 16;
+                // A light source: `emission` at region cell `p` of column `col`.
+                let mut emit = |p: usize, col: usize, emission: u8| {
+                    if block.is_empty() {
+                        block.resize(total, 0);
+                    }
+                    block[p] = emission;
+                    if emission > SPENT[col] {
+                        queue.push(p as u32);
+                    }
+                };
                 if section.blocks.bits() == 0 {
                     let id = section.get(0);
                     if id == 0 {
                         continue;
                     }
                     let info = tables.info[id as usize];
-                    let packed = info as u16;
                     let emission = (info >> 16) as u8;
                     for ly in 0..16 {
-                        let y_offset = (y_base + ly) * (W * W);
-                        for lz in 0..16 {
-                            let row = (z_base + lz) * W + x_base;
-                            let p_row = y_offset + row;
-                            let near = &reachable[lz];
-                            states[p_row + near.start..p_row + near.end].fill(packed);
+                        let layer = (y_base + ly) * LAYER;
+                        for (near, col) in &rows {
+                            let p = layer + col;
+                            states[p..p + near.len()].fill(info as u16);
                             if emission > 0 {
-                                block[p_row + near.start..p_row + near.end].fill(emission);
-                                for lx in near.clone() {
-                                    if emission > SPENT[row + lx] {
-                                        queue.push((p_row + lx) as u32);
+                                for i in 0..near.len() {
+                                    emit(p + i, col + i, emission);
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                // Look the palette up once instead of every block. A palette
+                // may list states no block uses, so one that doesn't fit the
+                // tables is left to the loop below.
+                let mut infos = [0u32; 256];
+                let palette = section.blocks.unpack_ids(&mut slots[..]).filter(|palette| {
+                    palette.len() <= infos.len()
+                        && palette.iter().all(|&id| (id as usize) < tables.info.len())
+                });
+                if let Some(palette) = palette {
+                    let mut emits = false;
+                    for (info, &id) in infos.iter_mut().zip(palette) {
+                        // State 0 (air) neither dims nor emits.
+                        if id != 0 {
+                            *info = tables.info[id as usize];
+                            emits |= *info >> 16 != 0;
+                        }
+                    }
+                    let packed = infos.map(|info| info as u16);
+                    for ly in 0..16 {
+                        let layer = (y_base + ly) * LAYER;
+                        for (lz, (near, col)) in rows.iter().enumerate() {
+                            let p = layer + col;
+                            let from = (ly << 8 | lz << 4) + near.start;
+                            let slots = &slots[from..from + near.len()];
+                            for (state, slot) in states[p..p + near.len()].iter_mut().zip(slots) {
+                                *state = packed[usize::from(slot & 255)];
+                            }
+                            if emits {
+                                for (i, slot) in slots.iter().enumerate() {
+                                    let emission = (infos[usize::from(slot & 255)] >> 16) as u8;
+                                    if emission > 0 {
+                                        emit(p + i, col + i, emission);
                                     }
                                 }
                             }
@@ -437,27 +513,19 @@ fn light_chunk_with_scratch(
                 }
                 section.unpack(ids);
                 for ly in 0..16 {
-                    let y = y_base + ly;
-                    let y_offset = y * (W * W);
-                    for lz in 0..16 {
-                        let z = z_base + lz;
-                        let row = z * W + x_base;
-                        let p_row = y_offset + row;
-                        let i_row = (ly << 8) | (lz << 4);
-                        for lx in reachable[lz].clone() {
-                            let id = ids[i_row + lx];
+                    let layer = (y_base + ly) * LAYER;
+                    for (lz, (near, col)) in rows.iter().enumerate() {
+                        let p = layer + col;
+                        let from = (ly << 8 | lz << 4) + near.start;
+                        for (i, &id) in ids[from..from + near.len()].iter().enumerate() {
                             if id == 0 {
                                 continue;
                             }
-                            let p = p_row + lx;
                             let info = tables.info[id as usize];
-                            states[p] = info as u16;
+                            states[p + i] = info as u16;
                             let emission = (info >> 16) as u8;
                             if emission > 0 {
-                                block[p] = emission;
-                                if emission > SPENT[row + lx] {
-                                    queue.push(p as u32);
-                                }
+                                emit(p + i, col + i, emission);
                             }
                         }
                     }
@@ -465,80 +533,51 @@ fn light_chunk_with_scratch(
             }
         }
     }
-
-    // Columns of missing neighbour chunks neither hold nor pass light.
-    scratch.present.resize(W * W, false);
-    for z in 0..W {
-        for x in 0..W {
-            scratch.present[z * W + x] = region[z / 16][x / 16].is_some();
-        }
-    }
-    let present = &scratch.present[..W * W];
-
-    scratch.lowest.resize(W * W, h as i32);
-    let lowest = &mut scratch.lowest[..W * W];
-
-    for z in 0..W {
-        for x in 0..W {
-            let col = z * W + x;
-            if !present[col] || !sky_light {
-                lowest[col] = h as i32;
-                continue;
-            }
-            if SPENT[col] >= 15 {
-                // Not even full sky light gets from here to the centre; 0
-                // keeps the column out of its neighbours' `deepest`.
-                lowest[col] = 0;
-                continue;
-            }
-            // The top layer (above the occupied range) is always open sky.
-            let mut y = h as i32 - 1;
-            let mut p = (h - 1) * (W * W) + col;
-            sky[p] = 15;
-            while y > 0 {
-                let next_p = p - (W * W);
-                if tables.packed_edge_occluded(states[p], states[next_p]) {
-                    break;
-                }
-                y -= 1;
-                p = next_p;
-                sky[p] = 15;
-            }
-            lowest[col] = y;
-        }
-    }
+    let spent = &*spent;
 
     if sky_light {
-        for z in 0..W {
-            for x in 0..W {
-                let col = z * W + x;
-                if !present[col] || SPENT[col] >= 15 {
-                    continue;
+        // The layers above the occupied sections, or the top one when there
+        // are none, are open sky in every column. (Columns light never leaves
+        // get it too: it only keeps light from being written there.)
+        let clear = (top_section * 16).min(h - 1);
+        sky.resize(clear * LAYER, 0);
+        sky.resize(total, 15);
+        // Follow the open columns down layer by layer, to each one's lowest
+        // sky source. 0 keeps the columns that can't light the centre out of
+        // their neighbours' `deepest`.
+        lowest.fill(0);
+        open.clear();
+        open.extend((0..LAYER as u16).filter(|&col| spent[usize::from(col)] < 15));
+        for y in (1..=clear).rev() {
+            if open.is_empty() {
+                break;
+            }
+            let (below, top) = states[(y - 1) * LAYER..(y + 1) * LAYER].split_at(LAYER);
+            let sky = &mut sky[(y - 1) * LAYER..y * LAYER];
+            open.retain(|&col| {
+                let col = usize::from(col);
+                if tables.packed_edge_occluded(top[col], below[col]) {
+                    lowest[col] = y as u32;
+                    return false;
                 }
-                let own = lowest[col];
-                let mut deepest = own;
-                for (nx, nz) in [
-                    (x.wrapping_sub(1), z),
-                    (x + 1, z),
-                    (x, z.wrapping_sub(1)),
-                    (x, z + 1),
-                ] {
-                    if nx < W && nz < W && present[nz * W + nx] {
-                        deepest = deepest.max(lowest[nz * W + nx]);
-                    }
-                }
-                // Seed propagation from the source cells that border darker cells.
-                let from = own.max(0) as usize;
-                let to = (deepest as usize).min(h.saturating_sub(1));
-                if from <= to {
-                    let mut p = from * (W * W) + col;
-                    for _ in from..=to {
-                        if sky[p] == 15 {
-                            sky_queue.push(p as u32);
-                        }
-                        p += W * W;
-                    }
-                }
+                sky[col] = 15;
+                true
+            });
+        }
+        // Seed propagation from the source cells that border darker cells.
+        // The columns looked at are never on the region's edge.
+        for col in 0..LAYER {
+            if spent[col] >= 15 {
+                continue;
+            }
+            let own = lowest[col];
+            let deepest = own
+                .max(lowest[col - 1])
+                .max(lowest[col + 1])
+                .max(lowest[col - SIDE])
+                .max(lowest[col + SIDE]);
+            for y in own..=deepest {
+                sky_queue.push((y as usize * LAYER + col) as u32);
             }
         }
     }
@@ -553,15 +592,13 @@ fn light_chunk_with_scratch(
             head += 1;
             let level = light[p];
             let min_threshold = level - 1;
-            let y = p / (W * W);
-            let col = p % (W * W);
-            let z = col / W;
-            let x = col % W;
+            let col = p % LAYER;
             let from = states[p];
             let from_row = (from >> 4) as usize * types;
 
-            // Neighbours by linear offset; `present` only depends on the
-            // column, and the axis bounds rule out wrapping.
+            // Neighbours by linear offset. A queued cell is above its column's
+            // `spent`, which the region's edge columns (15 or more) never
+            // allow, so the four beside it are in the same layer.
             macro_rules! step_neighbour {
                 ($d:expr, $q:expr, $col:expr) => {{
                     let q = $q;
@@ -572,7 +609,7 @@ fn light_chunk_with_scratch(
                             if block_masks[from_row + (to >> 4) as usize] & (1 << $d) == 0 {
                                 let next = level - damp;
                                 light[q] = next;
-                                if next > SPENT[$col] {
+                                if next > spent[$col] {
                                     queue.push(q as u32);
                                 }
                             }
@@ -580,36 +617,29 @@ fn light_chunk_with_scratch(
                     }
                 }};
             }
-            if y > 0 {
-                step_neighbour!(0, p - W * W, col);
+            if p >= LAYER {
+                step_neighbour!(0, p - LAYER, col);
             }
-            if y + 1 < h {
-                step_neighbour!(1, p + W * W, col);
+            if p + LAYER < total {
+                step_neighbour!(1, p + LAYER, col);
             }
-            if z > 0 && present[col - W] {
-                step_neighbour!(2, p - W, col - W);
-            }
-            if z + 1 < W && present[col + W] {
-                step_neighbour!(3, p + W, col + W);
-            }
-            if x > 0 && present[col - 1] {
-                step_neighbour!(4, p - 1, col - 1);
-            }
-            if x + 1 < W && present[col + 1] {
-                step_neighbour!(5, p + 1, col + 1);
-            }
+            step_neighbour!(2, p - SIDE, col - SIDE);
+            step_neighbour!(3, p + SIDE, col + SIDE);
+            step_neighbour!(4, p - 1, col - 1);
+            step_neighbour!(5, p + 1, col + 1);
         }
     };
     spread(sky, sky_queue);
     spread(block, queue);
-    let result = pack_lighting(sections, h, sky, block, sky_light);
+    let result = pack_lighting::<SIDE>(sections, h, sky, block, sky_light);
     scratch.clear_queues();
     result
 }
 
-/// Extract just the centre column's light (`sections` of it); never copy
-/// worker snapshot sections.
-fn pack_lighting(
+/// Extract just the centre column's light (`sections` of it) from a region
+/// `SIDE` wide; never copy worker snapshot sections. An empty `sky` or `block`
+/// is dark everywhere.
+fn pack_lighting<const SIDE: usize>(
     sections: usize,
     h: usize,
     sky: &[u8],
@@ -617,29 +647,33 @@ fn pack_lighting(
     sky_light: bool,
 ) -> Vec<Light> {
     let open = if sky_light { 0xF0 } else { 0x00 };
+    let edge = (SIDE - 16) / 2;
+    let dark = [0u8; 16];
     (0..sections)
         .map(|si| {
             if si * 16 >= h {
                 return Light::Uniform(open);
             }
             let mut data = [open; 4096];
-            for ly in 0..16 {
-                let y = si * 16 + ly;
+            for (row, out) in data.chunks_exact_mut(16).enumerate() {
+                let (y, z) = (si * 16 + (row >> 4), edge + (row & 15));
                 if y >= h {
-                    continue;
+                    break;
                 }
-                let y_offset = y * (W * W);
-                for lz in 0..16 {
-                    let p_row = y_offset + (16 + lz) * W + 16;
-                    let out_row = (ly << 8) | (lz << 4);
-                    for lx in 0..16 {
-                        let p = p_row + lx;
-                        data[out_row + lx] = sky[p] << 4 | block[p];
+                let p = (y * SIDE + z) * SIDE + edge;
+                let cells = |light: &[u8]| -> [u8; 16] {
+                    if light.is_empty() {
+                        return dark;
                     }
+                    std::array::from_fn(|lx| light[p..p + 16][lx])
+                };
+                let (sky, block) = (cells(sky), cells(block));
+                for lx in 0..16 {
+                    out[lx] = sky[lx] << 4 | block[lx];
                 }
             }
             let first = data[0];
-            if data.iter().all(|&v| v == first) {
+            if data == [first; 4096] {
                 Light::Uniform(first)
             } else {
                 Light::Full(Box::new(data))
@@ -676,15 +710,31 @@ pub fn apply_relighting(chunk: &mut Chunk, lights: Vec<Light>, changed: &mut Lig
             continue;
         }
         let mut classes = 0;
-        for i in 0..4096 {
-            if old.get(i) != light.get(i) {
-                let (x, y, z) = (i as i32 & 15, (i >> 8) as i32, (i >> 4) as i32 & 15);
-                classes |= 1 << LightChanges::class(x, y, z);
+        for row in 0..256 {
+            let differs = light_row(old, row) ^ light_row(&light, row);
+            if differs != 0 {
+                // One bit for the low face, the inside and the high face of x.
+                let x = u32::from(differs & 0xFF != 0)
+                    | u32::from(differs << 8 >> 16 != 0) << 1
+                    | u32::from(differs >> 120 != 0) << 2;
+                classes |= x << LightChanges::class(0, (row >> 4) as i32, row as i32 & 15);
             }
         }
         if classes != 0 {
             changed.add((chunk.x, sy as i32, chunk.z), classes);
             Arc::make_mut(section).light = light;
+        }
+    }
+}
+
+/// The packed light of the 16 blocks along x in `row` (`y << 4 | z`), x 0 in the
+/// low byte.
+#[inline]
+fn light_row(light: &Light, row: usize) -> u128 {
+    match light {
+        Light::Uniform(v) => u128::from_le_bytes([*v; 16]),
+        Light::Full(a) => {
+            u128::from_le_bytes(std::array::from_fn(|x| a[row * 16..row * 16 + 16][x]))
         }
     }
 }
@@ -1422,6 +1472,8 @@ mod tests {
     const SLAB: u32 = 3;
     /// Air, stone, torch and a bottom slab (full bottom face, half sides,
     /// empty top), with a third face shape for the half sides.
+    /// The width of the whole 3x3 region, as the old code kept it.
+    const W: usize = 48;
     fn tables() -> LightTables {
         let cell = |dampening, emission, faces: [u16; 6]| Cell {
             dampening,
@@ -2099,7 +2151,10 @@ mod tests {
         let mut old = fixture.clone();
         let mut new = fixture.clone();
         baseline_apply(&mut old, baseline_pack(&fixture, h, &sky, &block));
-        apply_lighting(&mut new, pack_lighting(SECTIONS, h, &sky, &block, true));
+        apply_lighting(
+            &mut new,
+            pack_lighting::<W>(SECTIONS, h, &sky, &block, true),
+        );
         for (a, b) in old.sections.iter().zip(&new.sections) {
             for i in 0..4096 {
                 assert_eq!(a.light(i), b.light(i));
@@ -2116,14 +2171,17 @@ mod tests {
                     let mut current = fixture.clone();
                     let held = shared.then(|| current.clone());
                     // Warm up and detach for the uniquely-owned scenario.
-                    apply_lighting(&mut current, pack_lighting(SECTIONS, h, &sky, &block, true));
+                    apply_lighting(
+                        &mut current,
+                        pack_lighting::<W>(SECTIONS, h, &sky, &block, true),
+                    );
                     let started = Instant::now();
                     for _ in 0..500 {
                         let retained = shared.then(|| current.clone());
                         if optimized {
                             apply_lighting(
                                 black_box(&mut current),
-                                pack_lighting(
+                                pack_lighting::<W>(
                                     SECTIONS,
                                     h,
                                     black_box(&sky),
@@ -2584,7 +2642,7 @@ mod tests {
         };
         spread(&mut sky, &mut sky_queue);
         spread(&mut block, &mut queue);
-        pack_lighting(sections, h, &sky, &block, sky_light)
+        pack_lighting::<W>(sections, h, &sky, &block, sky_light)
     }
 
     #[test]
