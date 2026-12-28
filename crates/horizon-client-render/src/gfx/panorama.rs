@@ -270,7 +270,7 @@ impl Panorama {
                 })],
             }),
             multiview_mask: None,
-            cache: None,
+            cache: super::pipeline_cache::of(device).get(),
         });
         Self {
             pipeline,

@@ -159,7 +159,22 @@ impl Launcher {
             );
         }
         horizon_client::android_runtime::graphics_startup::configure(home.clone());
-        if horizon_client::android_runtime::graphics_startup::recover(&home) {
+        // Before the first renderer. Stored pipelines that worked in an earlier launch
+        // are likelier than the driver to have interrupted this one: they are gone now,
+        // so Vulkan gets another try before the rendering mode changes.
+        let pipelines = crate::platform::cache_dir().map(|dir| {
+            horizon_client::gfx::pipeline_cache::configure(
+                &dir.join("pipelines"),
+                &format!(
+                    "{} {}",
+                    crate::backend::VERSION,
+                    option_env!("HORIZON_ANDROID_BUILD_COMMIT").unwrap_or("unknown")
+                ),
+            )
+        });
+        if horizon_client::android_runtime::graphics_startup::recover(&home)
+            && !pipelines.is_some_and(|found| found.loaded)
+        {
             catalog.config.renderer = crate::catalog::RendererMode::VulkanCompatibility;
             if let Err(error) = catalog.config.save(&home) {
                 log::warn!("Could not save graphics recovery choice: {error}");

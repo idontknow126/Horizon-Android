@@ -384,7 +384,7 @@ impl Flat {
                 module: &module,
                 entry_point: Some(entry),
                 compilation_options: Default::default(),
-                cache: None,
+                cache: super::pipeline_cache::of(device).get(),
             })
         };
         let flatten = compute_pipeline(&compute_layout, "flatten");

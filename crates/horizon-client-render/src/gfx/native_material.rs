@@ -402,7 +402,7 @@ impl NativeMaterial {
                     })],
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache: super::pipeline_cache::of(device).get(),
             })
         };
         let blend = Some(wgpu::BlendState::ALPHA_BLENDING);

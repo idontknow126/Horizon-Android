@@ -286,6 +286,7 @@ pub mod pack_uniforms;
 mod pack_weather;
 mod page_runs;
 pub mod panorama;
+pub mod pipeline_cache;
 mod readback;
 mod resident;
 mod stars;
@@ -664,6 +665,7 @@ pub struct ReplacementContext {
     config: wgpu::SurfaceConfiguration,
     present_modes: Vec<wgpu::PresentMode>,
     hdr_output: Option<hdr::Output>,
+    pipeline_cache: Option<Arc<pipeline_cache::DeviceCache>>,
 }
 
 /// A frame to save as a PNG: F2's screenshot, an agent's `game_screenshot`,
@@ -953,6 +955,7 @@ pub struct Renderer {
     opaque_output: Option<opaque_output::OpaqueOutput>,
     #[cfg(target_os = "android")]
     startup: Option<crate::android_runtime::graphics_startup::Startup>,
+    pipelines: pipeline_cache::Settling,
     /// HDR output (Horizon setting): `Some` while the swapchain is HDR.
     hdr: Option<hdr::Hdr>,
     /// Which pixels of each block sprite may shine in HDR output (terrain.wgsl's
@@ -1996,7 +1999,7 @@ async fn open_backend(
         timing::GpuTimer::features(&adapter),
         cull::Cull::features(&adapter),
         oit::features(&adapter),
-    );
+    ) | pipeline_cache::features(&adapter);
     let required_limits = if use_compat_profile {
         mobile_compat_limits(&limits, gl)
     } else {
@@ -2258,6 +2261,14 @@ impl Renderer {
             }
             None => open_device(&window, offscreen, api, layers).await?,
         };
+        let (device_cache, cache_use) = match previous.as_ref() {
+            Some(renderer) => (
+                renderer.pipeline_cache.clone(),
+                pipeline_cache::begin(&device),
+            ),
+            None => pipeline_cache::open(&device, &adapter.get_info()),
+        };
+        let cache = pipeline_cache::of(&device);
         // Computed once from the opened device's limits (which may be clamped in
         // compatibility mode): the sprite arrays, shaders, and pack atlas all share it.
         let split = check_device_layers(&device, &adapter, layers)?;
@@ -2560,7 +2571,7 @@ impl Renderer {
                     })],
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache: cache.get(),
             })
         };
         let pipeline_in = |layout: &wgpu::PipelineLayout,
@@ -3390,7 +3401,7 @@ impl Renderer {
                     })],
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache: cache.get(),
             })
         };
         let entity_pipeline = |label, cull_mode, depth_write, compare, bias, blend, clouds| {
@@ -3603,7 +3614,7 @@ impl Renderer {
                 })],
             }),
             multiview_mask: None,
-            cache: None,
+            cache: cache.get(),
         };
         let additive_pipeline = device.create_render_pipeline(&additive_descriptor);
         // HDR output's mark on lightning bolts: fs_hdr_mark over the bolts' own vertex layout,
@@ -3685,7 +3696,7 @@ impl Renderer {
                 })],
             }),
             multiview_mask: None,
-            cache: None,
+            cache: cache.get(),
         };
         let celestial_pipeline = device.create_render_pipeline(&celestial_descriptor);
         let mut late_sky = opaque_terrain.as_ref().and_then(|_| {
@@ -3904,7 +3915,7 @@ impl Renderer {
                 })],
             }),
             multiview_mask: None,
-            cache: None,
+            cache: cache.get(),
         });
         let screen_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Horizon screen effects"),
@@ -3971,7 +3982,7 @@ impl Renderer {
                     })],
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache: cache.get(),
             })
         });
         let screen_capacity = 64;
@@ -4317,6 +4328,7 @@ impl Renderer {
             opaque_output: None,
             #[cfg(target_os = "android")]
             startup,
+            pipelines: pipeline_cache::Settling::new(device_cache, cache_use),
             hdr: None,
             emission_stats,
             hdr_output,
@@ -4411,6 +4423,7 @@ impl Renderer {
             config: self.config.clone(),
             present_modes: self.present_modes.clone(),
             hdr_output: self.hdr_output,
+            pipeline_cache: self.pipelines.cache.clone(),
         }
     }
     fn replacement_context(&self) -> ReplacementContext {
@@ -5991,8 +6004,10 @@ impl Renderer {
     pub fn install_built_shader_pack(
         &mut self,
         dimension: i32,
-        post: Option<pack_post::PackPost>,
+        mut post: Option<pack_post::PackPost>,
     ) -> Option<(Vec<String>, Vec<String>)> {
+        self.pipelines
+            .hold(post.as_mut().and_then(|post| post.cache_use.take()));
         if post.is_none() {
             self.pack_atlas = None;
         }
@@ -6052,6 +6067,7 @@ impl Renderer {
             weather_groups: [&self.weather.entity_layout, &self.weather.time_layout],
             pbr: self.pbr_maps.as_ref(),
         };
+        let cache_use = pipeline_cache::begin(&self.device);
         let (pack, labels) = native_pack::NativePack::new(
             &self.device,
             &self.queue,
@@ -6060,6 +6076,7 @@ impl Renderer {
             &constants,
             lights,
         )?;
+        self.pipelines.hold(cache_use);
         self.native = pack.draws().then_some(pack);
         if self.native.is_some() {
             self.pack_post = None;
@@ -9464,6 +9481,7 @@ impl Renderer {
             self.queue
                 .on_submitted_work_done(move || startup.complete());
         }
+        self.pipelines.submitted(&self.queue);
         if let Some(cull) = &mut self.cull {
             cull.submitted();
         }

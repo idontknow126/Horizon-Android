@@ -102,6 +102,7 @@ impl Stars {
             ..Default::default()
         });
         let attributes = wgpu::vertex_attr_array![0 => Float32x3];
+        let cache = super::pipeline_cache::of(device);
         let descriptor = wgpu::RenderPipelineDescriptor {
             label: Some("Stars"),
             layout: Some(&pipeline_layout),
@@ -146,7 +147,7 @@ impl Stars {
                 })],
             }),
             multiview_mask: None,
-            cache: None,
+            cache: cache.get(),
         };
         let pipeline = device.create_render_pipeline(&descriptor);
         let late_pipeline = late

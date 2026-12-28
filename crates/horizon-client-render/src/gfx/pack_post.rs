@@ -667,6 +667,8 @@ struct ShadowCacheKey {
 
 pub struct PackPost {
     pub notes: Vec<String>,
+    /// Until the renderer that draws it takes this over.
+    pub(super) cache_use: Option<super::pipeline_cache::Use>,
     passes: Vec<Pass>,
     /// Shadow cache for temporal reprojection.
     shadow_cache: ShadowCache,
@@ -1006,7 +1008,7 @@ fn helper(
             targets,
         }),
         multiview_mask: None,
-        cache: None,
+        cache: super::pipeline_cache::of(device).get(),
     });
     (pipeline, layout)
 }
@@ -1797,7 +1799,7 @@ fn build_pass(
                 targets: &targets,
             }),
             multiview_mask: None,
-            cache: None,
+            cache: super::pipeline_cache::of(device).get(),
         });
         (layout, pipeline)
     });
@@ -1952,7 +1954,7 @@ fn build_compute(
             module: &module,
             entry_point: Some("main"),
             compilation_options: Default::default(),
-            cache: None,
+            cache: super::pipeline_cache::of(device).get(),
         });
         (layout, pipeline)
     });
@@ -2030,6 +2032,7 @@ impl PackPost {
         screen: wgpu::TextureFormat,
         world: World<'_>,
     ) -> Self {
+        let cache_use = super::pipeline_cache::begin(device);
         let features = device.features();
         let mut formats: [wgpu::TextureFormat; BUFFERS] =
             std::array::from_fn(|i| texture_format(post.config.buffers[i].format, features));
@@ -2677,6 +2680,7 @@ impl PackPost {
         }
         let white = [255u8; 4];
         Self {
+            cache_use,
             notes,
             passes,
             terrain,

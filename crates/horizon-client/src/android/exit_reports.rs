@@ -154,6 +154,15 @@ fn query(env: &mut JNIEnv<'_>, activity: &JObject<'_>, dir: &Path) -> jni::error
             }
         }
     }
+    // A driver can crash on a stored pipeline long after it was loaded.
+    let native_crash = rows
+        .iter()
+        .filter(|row| row["reason"] == 5)
+        .filter_map(|row| row["timestamp_ms"].as_u64())
+        .max();
+    if let Some(stamp) = native_crash {
+        horizon_client::gfx::pipeline_cache::crashed(std::time::Duration::from_millis(stamp));
+    }
     report["collection_status"] = "ok".into();
     report["exits"] = rows.into();
     Ok(report)
