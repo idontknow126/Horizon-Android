@@ -1470,10 +1470,10 @@ mod tests {
     const STONE: u32 = 1;
     const TORCH: u32 = 2;
     const SLAB: u32 = 3;
-    /// Air, stone, torch and a bottom slab (full bottom face, half sides,
-    /// empty top), with a third face shape for the half sides.
     /// The width of the whole 3x3 region, as the old code kept it.
     const W: usize = 48;
+    /// Air, stone, torch and a bottom slab (full bottom face, half sides,
+    /// empty top), with a third face shape for the half sides.
     fn tables() -> LightTables {
         let cell = |dampening, emission, faces: [u16; 6]| Cell {
             dampening,
