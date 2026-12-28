@@ -496,6 +496,20 @@ mod bulk_tests {
                 operation.apply_bulk(&mut actual, &right[..length]);
                 for (i, actual) in actual.into_iter().enumerate() {
                     let expected = dispatched_binary_reference(operation, left[i], right[i]);
+                    // Which of two NaNs a sum or a product keeps is the compiler's choice (it
+                    // may swap the operands), so either one is right there, and nothing else.
+                    if matches!(operation, BinaryOp::Add | BinaryOp::Multiply)
+                        && left[i].is_nan()
+                        && right[i].is_nan()
+                    {
+                        const QUIET: u32 = 0x0040_0000;
+                        let kept = [left[i], right[i]].map(|nan| nan.to_bits() | QUIET);
+                        assert!(
+                            kept.contains(&actual.to_bits()) && kept.contains(&expected.to_bits()),
+                            "{operation:?}, index {i}"
+                        );
+                        continue;
+                    }
                     assert_eq!(
                         actual.to_bits(),
                         expected.to_bits(),

@@ -318,15 +318,13 @@ pub fn behind_server() -> bool {
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn behind() -> bool {
     // SAFETY: these read and set the calling thread's own nice value or
-    // policy (who 0, pid 0 is the calling thread on Linux and Android); `param` lives
-    // across the call.
+    // policy (who 0, pid 0 is the calling thread on Linux and Android).
     unsafe {
         let nice = libc::getpriority(libc::PRIO_PROCESS as _, 0);
         if nice + BEHIND <= 19 {
             libc::setpriority(libc::PRIO_PROCESS as _, 0, nice + BEHIND) == 0
         } else {
-            let param = libc::sched_param { sched_priority: 0 };
-            libc::sched_setscheduler(0, libc::SCHED_IDLE, &param) == 0
+            idle_class()
         }
     }
 }
@@ -410,10 +408,33 @@ pub fn idle_current() -> bool {
 
 #[cfg(target_os = "linux")]
 fn idle() -> bool {
+    idle_class()
+}
+
+/// Puts the calling thread in the idle class. Whether the OS took it.
+#[cfg(all(any(target_os = "linux", target_os = "android"), not(target_env = "musl")))]
+fn idle_class() -> bool {
     let param = libc::sched_param { sched_priority: 0 };
     // SAFETY: sets the calling thread's own policy (pid 0); `param` lives
     // across the call.
     unsafe { libc::sched_setscheduler(0, libc::SCHED_IDLE, &param) == 0 }
+}
+
+/// The same on musl, whose `sched_setscheduler` always fails with ENOSYS: straight to the
+/// kernel, whose `sched_param` is one int.
+#[cfg(all(target_os = "linux", target_env = "musl"))]
+fn idle_class() -> bool {
+    let priority: libc::c_int = 0;
+    // SAFETY: sets the calling thread's own policy (pid 0); `priority` lives
+    // across the call.
+    unsafe {
+        libc::syscall(
+            libc::SYS_sched_setscheduler,
+            0 as libc::c_long,
+            libc::SCHED_IDLE as libc::c_long,
+            &raw const priority,
+        ) == 0
+    }
 }
 
 #[cfg(target_vendor = "apple")]
@@ -789,6 +810,14 @@ mod tests {
         .unwrap();
     }
 
+    /// The calling thread's policy, asked of the kernel: musl's `sched_getscheduler` always
+    /// fails.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn policy() -> libc::c_int {
+        // SAFETY: reads the calling thread's own policy (pid 0).
+        unsafe { libc::syscall(libc::SYS_sched_getscheduler, 0 as libc::c_long) as libc::c_int }
+    }
+
     /// A helper goes behind only once a dedicated server asks for it, and
     /// then, on Linux and Android, 10 nice levels below the process or in the idle class.
     #[test]
@@ -804,7 +833,7 @@ mod tests {
             let (after, policy) = unsafe {
                 (
                     libc::getpriority(libc::PRIO_PROCESS as _, 0),
-                    libc::sched_getscheduler(0),
+                    policy(),
                 )
             };
             if before + super::BEHIND <= 19 {
@@ -830,8 +859,7 @@ mod tests {
         #[cfg(target_os = "linux")]
         std::thread::spawn(|| {
             assert!(super::idle_current());
-            // SAFETY: reads the calling thread's own policy.
-            assert_eq!(unsafe { libc::sched_getscheduler(0) }, libc::SCHED_IDLE);
+            assert_eq!(policy(), libc::SCHED_IDLE);
         })
         .join()
         .unwrap();

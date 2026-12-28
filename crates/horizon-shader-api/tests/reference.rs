@@ -62,7 +62,17 @@ fn every_stage_compiles_with_vanilla_s_function() {
 
 #[test]
 fn the_frame_s_wgsl_layout_is_the_uploaded_struct_s() {
-    let text = format!("{}{}", StageKind::Sky.prelude(Api::V0_1), vanilla(StageKind::Sky));
+    // 0.2 declares the whole struct, 0.1 the fields it had: the same offsets, without the rest.
+    for (api, fields) in [
+        (Api::V0_2, Frame::OFFSETS.len()),
+        (Api::V0_1, Frame::FIELDS_0_1),
+    ] {
+        check_frame_layout(api, fields);
+    }
+}
+
+fn check_frame_layout(api: Api, fields: usize) {
+    let text = format!("{}{}", StageKind::Sky.prelude(api), vanilla(StageKind::Sky));
     let module = validate(&text);
     let (_, ty) = module
         .types
@@ -72,7 +82,11 @@ fn the_frame_s_wgsl_layout_is_the_uploaded_struct_s() {
     let naga::TypeInner::Struct { members, span } = &ty.inner else {
         panic!("Frame is a struct")
     };
-    assert_eq!(*span as usize, std::mem::size_of::<Frame>());
+    let size = Frame::OFFSETS
+        .get(fields)
+        .copied()
+        .unwrap_or(std::mem::size_of::<Frame>());
+    assert_eq!(*span as usize, size, "{api:?}");
     let wgsl: Vec<_> = members
         .iter()
         .map(|m| (m.name.clone().unwrap(), m.offset as usize))
@@ -81,6 +95,7 @@ fn the_frame_s_wgsl_layout_is_the_uploaded_struct_s() {
         .fields
         .iter()
         .zip(Frame::OFFSETS)
+        .take(fields)
         .map(|(f, &o)| (f.name.to_owned(), o))
         .collect();
     assert_eq!(wgsl, rust);

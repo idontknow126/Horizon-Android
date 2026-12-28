@@ -143,3 +143,120 @@ impl NativePack {
             || self.post.is_some()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use horizon_shader_api::{check, package};
+
+    /// Every pack of the in-game shader store, built as `set_native_shader_pack` builds it,
+    /// with its options at their defaults: wgpu and the driver take each of its pipelines.
+    #[test]
+    fn every_store_pack_builds_its_pipelines_on_the_gpu() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+            return;
+        };
+        // As `create_device` asks: the adapter's own limits.
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                required_limits: adapter.limits(),
+                ..Default::default()
+            }))
+            .unwrap();
+        let layout = |bindings: &[wgpu::BindingType]| {
+            let entries: Vec<_> = (0..)
+                .zip(bindings)
+                .map(|(binding, &ty)| wgpu::BindGroupLayoutEntry {
+                    binding,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty,
+                    count: None,
+                })
+                .collect();
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: None,
+                entries: &entries,
+            })
+        };
+        let uniform = wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        };
+        let texture = |view_dimension| wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension,
+            multisampled: false,
+        };
+        let (flat, array) = (
+            texture(wgpu::TextureViewDimension::D2),
+            texture(wgpu::TextureViewDimension::D2Array),
+        );
+        let sampler = wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering);
+        // The renderer's terrain, entity and weather layouts (gfx.rs, weather.rs).
+        let globals = layout(&[
+            uniform, array, sampler, flat, sampler, array, array, array, array, array, array,
+            array, flat,
+        ]);
+        let entities = layout(&[uniform, flat, sampler, flat, sampler, flat, sampler, flat]);
+        let time = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: uniform,
+                count: None,
+            }],
+        });
+        let (mut built, mut failed) = (0, Vec::new());
+        let packs = package::all_horizon_shader_packs();
+        for (id, ..) in &packs {
+            let report = match check(&package::builtin_shader_pack(id).expect(id)) {
+                Ok(report) => report,
+                Err(problems) => {
+                    failed.push(format!("{id}: {}", problems[0]));
+                    continue;
+                }
+            };
+            let options = &report.manifest.options;
+            let constants: Vec<_> = options
+                .iter()
+                .map(|o| (o.id.clone(), o.kind.default_constant()))
+                .collect();
+            let has_material = report.stages.iter().any(|s| s.kind == StageKind::Material);
+            let terrain = TerrainShape {
+                globals: &globals,
+                flat: None,
+                sprites: [1.0, 2048.0],
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                sprite_tags: &[(3, 1), (7, 1)],
+                sprite_materials: &[(5, 1000)],
+                entities: &entities,
+                weather_groups: [&entities, &time],
+                pbr: None,
+            };
+            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let pack = NativePack::new(
+                &device,
+                &queue,
+                &terrain,
+                report,
+                &constants,
+                Default::default(),
+            );
+            let uncaught = pollster::block_on(scope.pop());
+            match (pack, uncaught) {
+                (Err(e), _) => failed.push(format!("{id}: {e}")),
+                (Ok(_), Some(e)) => failed.push(format!("{id}: {e}")),
+                (Ok((pack, _)), None) => {
+                    assert!(pack.draws(), "{id}");
+                    assert_eq!(pack.material.is_some(), has_material, "{id}");
+                    built += 1;
+                }
+            }
+        }
+        assert!(failed.is_empty(), "{built} built, {} failed: {failed:#?}", failed.len());
+        assert_eq!(built, packs.len());
+    }
+}

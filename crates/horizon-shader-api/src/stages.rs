@@ -548,8 +548,10 @@ const VERTEX_ENTRIES: &str = "\
 @vertex fn horizon_vs_vertex(
     @location(0) position: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) light: vec2<f32>,
     @location(3) tint: vec4<f32>, @location(4) material: u32, @location(5) flags: u32,
+    @location(6) block_position: vec3<f32>, @location(7) tags: u32, @location(8) emission: f32,
 ) -> @builtin(position) vec4<f32> {
-    let input = VertexInput(position, uv, material, light, tint, flags & 7u, flags >> 31u);
+    let input = VertexInput(position, uv, material, light, tint, flags & 7u, flags >> 31u,
+        block_position, tags, emission);
     return frame.projection * frame.view * vec4<f32>(vertex(input), 1.0);
 }
 ";
@@ -559,8 +561,10 @@ const VERTEX_ENTRIES_0_2: &str = "\
 @vertex fn horizon_vs_vertex(
     @location(0) position: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) light: vec2<f32>,
     @location(3) tint: vec4<f32>, @location(4) material: u32, @location(5) flags: u32,
+    @location(6) block_position: vec3<f32>, @location(7) tags: u32, @location(8) emission: f32,
 ) -> @builtin(position) vec4<f32> {
-    let input = VertexInput(position, uv, material, light, horizon_decode_rgba(tint), flags & 7u, flags >> 31u);
+    let input = VertexInput(position, uv, material, light, horizon_decode_rgba(tint), flags & 7u, flags >> 31u,
+        block_position, tags, emission);
     return frame.projection * frame.view * vec4<f32>(vertex(input), 1.0);
 }
 ";
@@ -817,6 +821,15 @@ pub struct Composed {
 }
 
 impl Composed {
+    fn push(&mut self, name: &str, text: &str) {
+        let start = self.text.len();
+        self.text += text;
+        if !text.ends_with('\n') {
+            self.text.push('\n');
+        }
+        self.parts.push((name.to_owned(), start..self.text.len()));
+    }
+
     /// The file, line and column (1-based) of a byte offset in `text`.
     pub fn locate(&self, offset: usize) -> (&str, usize, usize) {
         let (file, range) = self
@@ -850,6 +863,75 @@ pub fn post_target_declarations(manifest: &crate::manifest::Manifest) -> String 
         .collect()
 }
 
+/// The name `line` declares when it starts with an `override`.
+fn override_ident(line: &str) -> Option<&str> {
+    let rest = line.trim_start().strip_prefix("override")?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let rest = rest.trim_start();
+    let end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(rest.len());
+    (end > 0).then(|| &rest[..end])
+}
+
+/// `source` with its comments turned to spaces, every byte offset and line kept.
+fn without_comments(source: &str) -> String {
+    let mut out = source.as_bytes().to_vec();
+    let (mut i, mut depth) = (0, 0);
+    while i < out.len() {
+        let pair = out.get(i..i + 2);
+        if depth == 0 && pair == Some(b"//") {
+            while i < out.len() && out[i] != b'\n' {
+                out[i] = b' ';
+                i += 1;
+            }
+        } else if pair == Some(b"/*") || (depth > 0 && pair == Some(b"*/")) {
+            depth = if out[i] == b'/' { depth + 1 } else { depth - 1 };
+            out[i..i + 2].fill(b' ');
+            i += 2;
+        } else {
+            if depth > 0 && out[i] != b'\n' {
+                out[i] = b' ';
+            }
+            i += 1;
+        }
+    }
+    String::from_utf8(out).expect("whole characters are replaced")
+}
+
+/// The one-line `override` declarations of `source`: name, the declaration with its spaces
+/// evened out, and its byte range.
+fn overrides(source: &str) -> Vec<(String, String, std::ops::Range<usize>)> {
+    let (code, mut at, mut found) = (without_comments(source), 0, Vec::new());
+    for line in code.split_inclusive('\n') {
+        if let (Some(name), Some(end)) = (override_ident(line), line.find(';')) {
+            let start = line.len() - line.trim_start().len();
+            let words: Vec<&str> = line[start..end].split_whitespace().collect();
+            found.push((name.to_owned(), words.join(" "), at + start..at + end + 1));
+        }
+        at += line.len();
+    }
+    found
+}
+
+/// `source` without the `override`s that `before` declares in the same words: the vertex and
+/// material stages may both read an option, and they share one module. Spaces take their
+/// place, so errors keep their line and column; one that differs stays, and is refused as a
+/// redefinition.
+fn without_repeated_overrides(source: &str, before: &str) -> String {
+    let declared = overrides(before);
+    let mut out = source.to_owned();
+    for (name, words, range) in overrides(source) {
+        if declared.iter().any(|(n, w, _)| *n == name && *w == words) {
+            let blank = " ".repeat(range.len());
+            out.replace_range(range, &blank);
+        }
+    }
+    out
+}
+
 /// The WGSL of the stage `kind` whose own file is `file`: the prelude, the
 /// pack's shared files in order, the file, then the entry points, all of the pack's line.
 pub fn compose(pack: &Pack, kind: StageKind, file: &str) -> Composed {
@@ -858,23 +940,13 @@ pub fn compose(pack: &Pack, kind: StageKind, file: &str) -> Composed {
         text: String::new(),
         parts: Vec::new(),
     };
-    let mut push = |name: &str, text: &str| {
-        let start = composed.text.len();
-        composed.text += text;
-        if !text.ends_with('\n') {
-            composed.text.push('\n');
-        }
-        composed
-            .parts
-            .push((name.to_owned(), start..composed.text.len()));
-    };
     let mut prelude = kind.prelude(api) + &texture_declarations(&pack.manifest.textures);
     if kind == StageKind::Post {
         prelude += &post_target_declarations(&pack.manifest);
     }
-    push("<prelude>", &prelude);
+    composed.push("<prelude>", &prelude);
     for shared in pack.manifest.shared.iter().filter(|s| *s != file) {
-        push(shared, pack.source(shared).unwrap_or_default());
+        composed.push(shared, pack.source(shared).unwrap_or_default());
     }
     // The stage's own extra files, between the shared ones and its file.
     let m = &pack.manifest;
@@ -888,10 +960,11 @@ pub fn compose(pack: &Pack, kind: StageKind, file: &str) -> Composed {
     };
     for extra in stage.into_iter().flat_map(|s| &s.files) {
         if extra != file && !m.shared.contains(extra) {
-            push(extra, pack.source(extra).unwrap_or_default());
+            composed.push(extra, pack.source(extra).unwrap_or_default());
         }
     }
-    push(file, pack.source(file).unwrap_or_default());
+    composed.push(file, pack.source(file).unwrap_or_default());
+    let material = composed.text.clone();
     // They draw terrain together: the vertex stage's function is in the material's module.
     if kind == StageKind::Material
         && let Some(vertex) = &m.vertex
@@ -899,17 +972,18 @@ pub fn compose(pack: &Pack, kind: StageKind, file: &str) -> Composed {
         for extra in vertex.files.iter().chain(std::iter::once(&vertex.file)) {
             let own = stage.is_some_and(|s| s.files.contains(extra));
             if !own && !m.shared.contains(extra) {
-                push(extra, pack.source(extra).unwrap_or_default());
+                let source = pack.source(extra).unwrap_or_default();
+                composed.push(extra, &without_repeated_overrides(source, &material));
             }
         }
     }
     if kind == StageKind::Material && m.displacement.is_some() {
-        push(
+        composed.push(
             "<entries>",
             &(kind.entries(api).to_owned() + DISPLACEMENT_ENTRIES),
         );
     } else {
-        push("<entries>", kind.entries(api));
+        composed.push("<entries>", kind.entries(api));
     }
     composed
 }
@@ -919,4 +993,36 @@ pub fn compose(pack: &Pack, kind: StageKind, file: &str) -> Composed {
 pub fn calls_set_surface(source: &str) -> bool {
     let call = "set_surface(";
     source.matches(call).count() > MATERIAL_HELPERS.matches(call).count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_override_repeated_in_the_same_words_is_blanked_in_place() {
+        let material = "override wind: f32 = 1.0; // é\n";
+        let vertex = "fn b() {}\noverride wind:  f32 = 1.0; fn a() {}\n";
+        let out = without_repeated_overrides(vertex, material);
+        assert_eq!(out.len(), vertex.len());
+        assert_eq!(
+            out.lines().nth(1).unwrap().find("fn a"),
+            vertex.lines().nth(1).unwrap().find("fn a")
+        );
+        assert!(!out.lines().nth(1).unwrap().contains("wind"));
+    }
+
+    #[test]
+    fn an_override_that_differs_or_is_only_commented_out_stays() {
+        let vertex = "override wind: f32 = 1.0;\n";
+        for before in [
+            "override wind: f32 = 2.0;\n",
+            "override wind: i32 = 1;\n",
+            "override windy: f32 = 1.0;\n",
+            "// override wind: f32 = 1.0;\n",
+            "/* /* */\noverride wind: f32 = 1.0;\n*/\n",
+        ] {
+            assert_eq!(without_repeated_overrides(vertex, before), vertex, "{before}");
+        }
+    }
 }

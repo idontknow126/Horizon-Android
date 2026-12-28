@@ -1740,6 +1740,8 @@ mod tests {
             },
         );
         let buffer = crate::gfx::copy_frame(device, &mut encoder, &frame, [8, 4]);
+        // As the renderer does before it submits a frame.
+        uploads.finish(&encoder);
         queue.submit([encoder.finish()]);
         if let Some(error) = pollster::block_on(scope.pop()) {
             panic!("{error}");
@@ -1872,6 +1874,8 @@ mod tests {
             },
         ));
         let buffer = crate::gfx::copy_frame(device, &mut encoder, &frame, [8, 4]);
+        // As the renderer does before it submits a frame.
+        uploads.finish(&encoder);
         queue.submit([encoder.finish()]);
         if let Some(error) = pollster::block_on(scope.pop()) {
             panic!("{error}");

@@ -217,8 +217,8 @@ fn refuses_what_this_build_does_not_read() {
     let cases = [
         (text.replace("schema = 1", "schema = 2"), "schema 2"),
         (
-            text.replace("api = \"0.1\"", "api = \"0.2\""),
-            "shader API 0.2",
+            text.replace("api = \"0.1\"", "api = \"0.3\""),
+            "shader API 0.3",
         ),
         (
             text.replace("\"sample_pack\"", "\"Sample\""),
@@ -293,8 +293,12 @@ fn refuses_what_this_build_does_not_read() {
     assert!(refused(no_stage).contains("no stage"));
     let mirror = format!("{no_stage}[sky]\nfile = \"sky.wgsl\"\n[reflection]\n");
     assert!(refused(&mirror).contains("[reflection] needs [material]"));
-    let many = (0..9).map(|i| format!("[[post]]\nfile = \"p{i}.wgsl\"\n"));
-    assert!(refused(&format!("{no_stage}{}", many.collect::<String>())).contains("9 post passes"));
+    let many = |n: usize| {
+        let posts = (0..n).map(|i| format!("[[post]]\nfile = \"p{i}.wgsl\"\n"));
+        format!("{no_stage}{}", posts.collect::<String>())
+    };
+    assert!(refused(&many(13)).contains("13 post passes"));
+    assert_eq!(Manifest::parse(&many(12)).unwrap().post.len(), 12);
 }
 
 #[test]
@@ -603,4 +607,26 @@ fn post_outputs_are_named_scaled_and_never_the_last_pass() {
         let e = pack(passes).unwrap_err();
         assert!(e.contains(why), "{passes}: {e}");
     }
+}
+
+/// A file named as a store pack is that pack only when it holds it: an installed copy follows
+/// this build's, and a player's own pack stays the player's.
+#[test]
+fn a_player_s_pack_named_like_a_store_pack_stays_theirs() {
+    let dir = std::env::temp_dir().join(format!("horizon-store-name-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("golden_hour-1.0.0.hshader");
+    let store = horizon_shader_api::builtin_shader_pack("golden_hour").unwrap();
+
+    std::fs::write(&path, Pack::read(sample_dir()).unwrap().package().unwrap()).unwrap();
+    assert_eq!(Pack::read(&path).unwrap().manifest.id, "sample_pack");
+    assert_eq!(Pack::read_manifest(&path).unwrap().id, "sample_pack");
+
+    for copy in [store.package().unwrap(), b"cut short".to_vec()] {
+        std::fs::write(&path, copy).unwrap();
+        let read = Pack::read(&path).unwrap();
+        assert_eq!(read.sha256().unwrap(), store.sha256().unwrap());
+        assert_eq!(Pack::read_manifest(&path).unwrap().id, "golden_hour");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }

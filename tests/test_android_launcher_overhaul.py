@@ -1012,7 +1012,8 @@ class LauncherOverhaulTests(unittest.TestCase):
 
     def test_pc_horizon_shader_mod_rain_and_import_parity(self) -> None:
         native_material = (ROOT / "crates/horizon-client-render/src/gfx/native_material.rs").read_text(encoding="utf-8")
-        self.assertIn("override_ident(line)", native_material)
+        shader_stages = (ROOT / "crates/horizon-shader-api/src/stages.rs").read_text(encoding="utf-8")
+        self.assertIn("override_ident(line)", shader_stages)
         self.assertIn("horizon_block_sprite_size()", native_material)
         self.assertIn("vertex_stage_overrides_and_helpers_link_with_material", native_material)
 

@@ -470,6 +470,22 @@ pub fn stack_lines(backtrace: &str, from_panic: bool) -> String {
         .collect()
 }
 
+/// `stack` after the frame of [`DebugCrash::new`], which only some platforms and builds keep
+/// (elsewhere it is inlined): the stack as it is without one at its top.
+fn past_new(stack: &str) -> &str {
+    let mut rest = stack;
+    for _ in 0..4 {
+        let Some((frame, below)) = rest.split_once('\n') else {
+            break;
+        };
+        rest = below;
+        if frame.contains("DebugCrash::new") || frame.contains("DebugCrash>::new") {
+            return rest;
+        }
+    }
+    stack
+}
+
 /// A source path without the build machine's folders: relative to the workspace, or from the
 /// crate's folder for dependencies (`winit-0.30.13/src/event_loop.rs:642:56`).
 fn short_path(path: &str) -> String {
@@ -559,11 +575,12 @@ impl DebugCrash {
     pub const MESSAGE: &str = "Manually triggered debug crash";
     #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
+        let stack = stack_lines(
+            &std::backtrace::Backtrace::force_capture().to_string(),
+            false,
+        );
         Self {
-            stack: stack_lines(
-                &std::backtrace::Backtrace::force_capture().to_string(),
-                false,
-            ),
+            stack: past_new(&stack).to_owned(),
         }
     }
 }
@@ -772,6 +789,16 @@ mod tests {
         let crash = err.downcast_ref::<DebugCrash>().unwrap();
         assert!(!crash.stack.contains("DebugCrash::new"));
         assert!(crash.stack.contains("debug_crash_carries_its_stack"));
+    }
+
+    #[test]
+    fn only_a_leading_debug_crash_new_frame_is_dropped() {
+        let caller = "game::tick (a.rs:1:1)\nmain (b.rs:2:2)\n";
+        for new in ["horizon::crash::DebugCrash::new", "<horizon::crash::DebugCrash>::new"] {
+            assert_eq!(past_new(&format!("{new} (crash.rs:3:3)\n{caller}")), caller);
+        }
+        assert_eq!(past_new(caller), caller);
+        assert_eq!(past_new(""), "");
     }
 
     #[test]

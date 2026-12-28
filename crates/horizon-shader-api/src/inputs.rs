@@ -337,6 +337,9 @@ pub const VERTEX_INPUT: Struct = Struct {
         tint: "vec4<f32>" = "The vertex colour (biome tint, face shade, ambient occlusion); alpha 1.",
         face: "u32" = "For a fluid, the face of the block the corner is on (as `MaterialInput.face`), else 0.",
         fluid: "u32" = "1 on a fluid's surface (water or lava), else 0.",
+        block_position: "vec3<f32>" = "The corner inside its 16×16×16 section, 0..16, before the section's offset is added.",
+        tags: "u32" = "The pack's sprite tags this quad's sprite has: bit i for the manifest's i-th `[[tags]]`.",
+        emission: "f32" = "How strongly the block itself shines, 0..1, by its kind of light; 0 for most blocks.",
     },
 };
 

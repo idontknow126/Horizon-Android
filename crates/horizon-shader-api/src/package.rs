@@ -56,12 +56,31 @@ pub fn is_pack(path: &Path) -> bool {
 impl Pack {
     /// Reads only the manifest, without loading or validating shader source.
     pub fn read_manifest(path: &Path) -> Result<Manifest, String> {
-        if path.is_file()
-            && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-            && let Some(builtin) = builtin_shader_pack(stem)
-        {
-            return Ok(builtin.manifest);
+        if let Some(store) = Self::store_copy(path) {
+            return Ok(store.manifest);
         }
+        Self::read_own_manifest(path)
+    }
+
+    /// This build's version of the store pack the file at `path` is a copy of, so an installed
+    /// one follows the game's. A player's own pack that only shares its file name is not one:
+    /// its manifest says another id, name or authors. A file with no readable manifest is
+    /// taken by its name, as a damaged copy.
+    fn store_copy(path: &Path) -> Option<Pack> {
+        if !path.is_file() {
+            return None;
+        }
+        let store = builtin_shader_pack(path.file_stem()?.to_str()?)?;
+        let ours = &store.manifest;
+        match Self::read_own_manifest(path) {
+            Ok(own) if (&own.id, &own.name, &own.authors) != (&ours.id, &ours.name, &ours.authors) => {
+                None
+            }
+            _ => Some(store),
+        }
+    }
+
+    fn read_own_manifest(path: &Path) -> Result<Manifest, String> {
         let file = std::fs::File::open(if path.is_dir() {
             path.join(MANIFEST)
         } else {
@@ -88,11 +107,8 @@ impl Pack {
     /// Reads `path`: a `.hshader` file, or a folder (its hidden files and
     /// folders, such as `.git`, are skipped).
     pub fn read(path: &Path) -> Result<Pack, String> {
-        if path.is_file()
-            && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-            && let Some(builtin) = builtin_shader_pack(stem)
-        {
-            return Ok(builtin);
+        if let Some(store) = Self::store_copy(path) {
+            return Ok(store);
         }
         let mut files = BTreeMap::new();
         if path.is_dir() {
@@ -774,6 +790,17 @@ gpu_ms = 1.5
                 "material.wgsl",
                 r#"override reflections: bool = true;
 
+// How far what lies behind the water is, in blocks from the camera, at `screen`.
+fn scene_distance(screen: vec2<f32>) -> f32 {
+    let depth = textureLoad(opaque_depth, vec2<i32>(screen * frame.resolution), 0);
+    if depth <= 0.0 {
+        return 1024.0; // The sky.
+    }
+    let clip = vec4<f32>(screen.x * 2.0 - 1.0, 1.0 - screen.y * 2.0, depth, 1.0);
+    let view = frame.projection_inverse * clip;
+    return length(view.xyz / view.w);
+}
+
 // Ultra-soft 5-tap rotated Poisson penumbra filter for realistic soft shadows on mobile GPUs
 fn sample_soft_shadow(world_pos: vec3<f32>, normal: vec3<f32>, ndotl: f32) -> f32 {
     if frame.has_shadow == 0u {
@@ -841,7 +868,7 @@ fn material(input: MaterialInput) -> Surface {
         let wave_normal = normalize(input.normal + vec3<f32>(wave.x * 9.0, 0.0, wave.y * 9.0));
         let view_dir = normalize(-input.position);
         let fresnel = clamp(0.24 + 0.68 * pow(1.0 - max(dot(wave_normal, view_dir), 0.0), 3.2), 0.22, 0.92);
-        let scene_z = linear_depth(opaque_depth(input.screen));
+        let scene_z = scene_distance(input.screen);
         let water_depth = max(scene_z - dist, 0.0);
         let depth_absorb = clamp(1.0 - exp(-water_depth * 0.32), 0.0, 1.0);
         let shallow_water = mix(vec3<f32>(0.10, 0.52, 0.66), vec3<f32>(0.04, 0.20, 0.34), night) * input.lightmap;
@@ -1223,6 +1250,17 @@ fn sky(input: SkyInput) -> vec4<f32> {
                 r#"override water_mirror: bool = true;
 override water_clarity: f32 = 0.72;
 
+// How far what lies behind the water is, in blocks from the camera, at `screen`.
+fn scene_distance(screen: vec2<f32>) -> f32 {
+    let depth = textureLoad(opaque_depth, vec2<i32>(screen * frame.resolution), 0);
+    if depth <= 0.0 {
+        return 1024.0; // The sky.
+    }
+    let clip = vec4<f32>(screen.x * 2.0 - 1.0, 1.0 - screen.y * 2.0, depth, 1.0);
+    let view = frame.projection_inverse * clip;
+    return length(view.xyz / view.w);
+}
+
 fn material(input: MaterialInput) -> Surface {
     let world = input.position + frame.camera_position;
     let ndotl = max(dot(input.normal, frame.light_direction), 0.0);
@@ -1230,7 +1268,7 @@ fn material(input: MaterialInput) -> Surface {
     let caustic = pow(max(sin(world.x * 2.6 + frame.time * 2.8) * cos(world.z * 2.6 - frame.time * 2.2), 0.0), 2.0);
     if input.fluid == 1u {
         let dist = length(input.position);
-        let scene_z = linear_depth(opaque_depth(input.screen));
+        let scene_z = scene_distance(input.screen);
         let water_depth = max(scene_z - dist, 0.0);
         let absorb = clamp(1.0 - exp(-water_depth * 0.26), 0.0, 1.0);
         let shallow = vec3<f32>(0.18, 0.92, 0.86) * input.lightmap;
